@@ -7,15 +7,21 @@ const float ROCK_STAIN_WEIGHTS[ROCK_OCTAVES] = float[ROCK_OCTAVES](0.32, 0.22, 0
 // Le creusement n'utilise que les octaves de 18 m et moins : les plus grandes perceraient les arêtes fines
 const int ROCK_CARVE_FIRST = 2;
 // Profondeur du creusement relative à la longueur d'onde, et profondeur maximale cumulée
-const float ROCK_CARVE = 0.15;
-const float ROCK_CARVE_MAX = 0.15 * (18.0 + 7.0 + 2.6 + 1.0);
-// Gain du bruit de gradient, plus doux que le value noise, pour un creusement de même profondeur moyenne
-const float ROCK_CARVE_GAIN = 1.5;
+const float ROCK_CARVE = 0.18;
+const float ROCK_CARVE_MAX = ROCK_CARVE * (18.0 + 7.0 + 2.6 + 1.0);
 // Le creusement est pentu : sur les parois, la distance est réduite d'autant pour que les rayons ne la traversent pas
-const float ROCK_CARVE_LIPSCHITZ = 2.0;
-// Arrondi des arêtes (en unités du bruit) : vives, les arêtes des grandes octaves courent sur des dizaines de mètres
-// en fils et en arcs nets ; les petites restent vives, comme une roche fracturée
-const float ROCK_CARVE_BEVEL[ROCK_OCTAVES] = float[ROCK_OCTAVES](0.0, 0.0, 0.25, 0.12, 0.0, 0.0);
+const float ROCK_CARVE_LIPSCHITZ = 1.0;
+// Inclinaison des facettes (en profondeurs de creusement par longueur d'onde)
+const float FACET_TILT = 0.8;
+// Hauteur des marches le long d'un prisme (en profondeurs de creusement)
+const float STEP_HEIGHT = 0.5;
+// Demi-largeur d'une cassure, écart maximal d'une diaclase à sa position régulière (en longueurs d'onde), et obliquité
+// maximale des diaclases
+const float JOINT_WIDTH = 0.12;
+const float JOINT_JITTER = 0.35;
+const float JOINT_SKEW = 0.6;
+// Étirement vertical des blocs de chaque octave : piliers entre diaclases, puis dalles et vires, puis éclats
+const float BLOCK_SQUASH[ROCK_OCTAVES] = float[ROCK_OCTAVES](1.0, 1.0, 0.5, 1.5, 0.7, 1.2);
 
 // Position de p (x, z relatifs à la caméra, y absolu) dans l'espace de l'octave i
 vec3 rockSpace(vec3 p, int i) {
@@ -27,17 +33,62 @@ float rockFade(int i, float footprint) {
   return smoothstep(2.0 * footprint, 4.0 * footprint, ROCK_WAVELENGTHS[i]);
 }
 
-// Profondeur (positive, m) dont la paroi est creusée : la surface ne fait que reculer, jamais avancer
-float rockCarve(vec3 p, float footprint) {
+// Octet n du hachage, dans [-1, 1]
+vec4 randomByte(uvec4 h, int n) {
+  return vec4((h >> uint(8 * n)) & 255u) * (1.0 / 127.5) - 1.0;
+}
+
+// Part de ce qui suit une diaclase, de 0 à 1 à travers la cassure
+vec2 joint(vec2 x) {
+  return clamp(0.5 + x / (2.0 * JOINT_WIDTH), 0.0, 1.0);
+}
+
+// Roche fracturée, dans [0, 1] : une première famille de diaclases, plans parallèles irrégulièrement espacés, débite des
+// tranches ; chaque tranche est débitée en prismes par une deuxième famille, d'obliquité propre. Les cassures butent
+// ainsi les unes sur les autres au lieu de se croiser en grille. Le long de son axe, chaque prisme est taillé en
+// marches. Seuls comptent les deux prismes voisins dans chacune des deux tranches voisines : six hachages, sans branche
+float rockBlocks(vec3 x, uvec3 cell) {
+  float a = floor(x.x + 0.5);
+  uint slab = uint(int(a)) + cell.x;
+  uvec4 s = hashBits4(uvec4(slab - 1u, slab, 0u, 0u), uvec4(0x9e3779b1u));
+  vec2 dx = x.x - a + vec2(0.5, -0.5);
+  vec2 y = x.y + randomByte(s, 0).xy + JOINT_SKEW * randomByte(s, 1).xy * dx;
+  vec2 b = floor(y + 0.5);
+  uvec2 row = uvec2(ivec2(b)) + cell.y;
+  uvec4 h = hashBits4(uvec4(row - 1u, row), s.xyxy);
+  // Position dans chaque prisme depuis son axe. Ils sont rangés ainsi : tranches en xz et yw, rangées en xy et zw
+  vec4 px = dx.xyxy, py = vec4(y - b + 0.5, y - b - 0.5);
+  // Marches le long du prisme : une période de quatre tiers à quatre longueurs d'onde (quatre cellules en comptent un nombre entier),
+  // et inégales
+  float axis = float(cell.z & 3u) + x.z;
+  vec4 rate = 0.25 * vec4(h % 3u + 1u);
+  vec4 along = fract((axis + JOINT_SKEW * (randomByte(s, 2).xyxy * px + randomByte(h, 1) * py)) * rate
+    + 0.7 * abs(fract(0.25 * axis + randomByte(h, 1)) - 0.5) + randomByte(h, 0));
+  vec4 fall = 2.0 * JOINT_WIDTH * rate;
+  vec4 steps = min(along / (1.0 - fall), (1.0 - along) / fall);
+  // Le plan de chaque prisme. Beaucoup affleurent (0) : ils se fondent dans la paroi intacte
+  vec4 face = clamp(0.3 + 0.65 * randomByte(h, 3) + FACET_TILT * (randomByte(h, 1) * px + randomByte(h, 2) * py)
+    + STEP_HEIGHT * (steps - 0.5), 0.0, 1.0);
+  vec2 across = joint(y - b - JOINT_JITTER * randomByte(h, 2).zw);
+  vec2 rows = mix(face.xy, face.zw, across);
+  return mix(rows.x, rows.y, joint(vec2(x.x - a - JOINT_JITTER * randomByte(s, 3).y)).x);
+}
+
+// Profondeur (positive, m) dont la paroi est creusée : la surface ne fait que reculer, jamais avancer. e : distance de p
+// à la paroi intacte. Loin de la surface, les octaves fines, qui n'y changeraient presque rien, sont omises : la
+// profondeur est alors minorée, et la distance reste sûre
+float rockCarve(vec3 p, float footprint, float e) {
   float carve = 0.0;
+  float block = 0.0;
+  float remaining = ROCK_CARVE_MAX;
   for (int i = ROCK_CARVE_FIRST; i < ROCK_OCTAVES; i++) {
     float fade = rockFade(i, footprint);
-    if (fade <= 0.0) break;
-    // |n| ne s'annule que sur des surfaces : entre deux creux reste une arête. Bruit de gradient : les creux du
-    // value noise s'alignaient sur ses cellules cubiques
-    float n = clamp(ROCK_CARVE_GAIN * edgeGradientNoise3(rockSpace(p, i), uRockCell[i]), -1.0, 1.0);
-    float bevel = ROCK_CARVE_BEVEL[i];
-    carve += fade * ROCK_CARVE * ROCK_WAVELENGTHS[i] * (sqrt(n * n + bevel * bevel) - bevel);
+    if (fade <= 0.0 || e + carve > 2.0 * remaining) break;
+    // D'un bloc au suivant, le découpage plus fin se décale
+    block = fade * rockBlocks(rockSpace(vec3(p.x, p.y * BLOCK_SQUASH[i], p.z), i) + 0.8 * block, uRockCell[i]);
+    float depth = ROCK_CARVE * ROCK_WAVELENGTHS[i];
+    carve += depth * block;
+    remaining -= depth;
   }
   return carve;
 }

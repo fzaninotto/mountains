@@ -38,7 +38,8 @@ Chaque push sur `main` est testé, construit et publié sur la branche `gh-pages
    gradients tirés des bits des mêmes hashs, sans table. Le value noise seul pose des dômes sur les sommets de sa
    grille ; le bruit de gradient seul passe par zéro à chaque sommet, et ses arêtes y feraient des cônes réguliers.
 4. **Bruit de gradient 3D** type Perlin, gradients uniformes sur la sphère, pour la couleur de la roche.
-5. **Perlin « amélioré » à 12 gradients d'arêtes** : variante moins coûteuse, pour creuser les parois.
+5. **Blocs fracturés** (`rockBlocks`) : tranches débitées en prismes puis en marches, à espacement irrégulier, pour creuser
+   les parois.
 6. **fBm** (fractional Brownian motion) : somme d'octaves, chacune tournée (matrice `M2`) et de fréquence doublée,
    pour casser l'alignement sur la grille.
 
@@ -96,7 +97,7 @@ Chaque push sur `main` est testé, construit et publié sur la branche `gh-pages
 26. **Cavité** obtenue par différence entre deux LOD : creux et bosses pilotent l'occlusion, la neige et la
     végétation.
 27. **Texturage procédural** : strates de roche inclinées, lichens, herbe, forêt en massifs aux lisières découpées,
-    blocs d'éboulis (un bloc aléatoire par cellule, jittered grid), neige dépendant de l'exposition.
+    pierres d'éboulis (polyèdres sur sept échelles tournées, en plaques et en coulées), neige dépendant de l'exposition.
 28. **Micro-relief en normal perturbation seulement** : rides de sable, touffes, sastrugi et éboulis inclinent la
     normale sans toucher à la géométrie.
 29. **Éclairage ambiant** : irradiance du ciel échantillonnée selon quelques directions pondérées, plus la lumière

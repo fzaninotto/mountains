@@ -57,8 +57,30 @@ export const CLIFF_JITTER_OCTAVES = [5, 7];
 export const STEEP_SLOPE = [0.25, 0.6];
 /** Amplitude des petites octaves sur la roche à nu, relative à leur amplitude normale. */
 export const ROCK_ROUGHNESS = 1.15;
-/** Sur la roche, les octaves plus fines que ceci (m) deviennent des crêtes vives. */
-export const RIDGE_WAVELENGTH = 120;
+/** De même pour les octaves plus fines que GULLY_MIN_WAVELENGTH : versants presque lisses entre les éperons. */
+export const SLOPE_ROUGHNESS = 0.25;
+/**
+ * Usure des octaves plus fines que WALL_DETAIL_WAVELENGTH hors des pentes raides, ajoutée à l'érosion entre ces niveaux
+ * de relief : sans elle, des cônes isolés se dressent là où la pente accumulée s'annule.
+ */
+export const SLOPE_WEAR = 0.7;
+export const MOUNTAIN_WEAR_LEVEL = [0.36, 0.6];
+/**
+ * Sur les pentes raides, les octaves entre GULLY_MIN_WAVELENGTH et WALL_DETAIL_WAVELENGTH (m) deviennent des éperons et
+ * des ravines alignés sur la pente, par plaques : leur fréquence (radians par longueur d'onde, deux
+ * arêtes par tour) et leur amplitude varient ensemble entre les valeurs de GULLY_FREQUENCY et GULLY_AMPLITUDE ; il en
+ * reste GULLY_WALL sur les parois.
+ */
+export const GULLY_MIN_WAVELENGTH = 40;
+export const GULLY_FREQUENCY = [5.5, 2.8];
+export const GULLY_AMPLITUDE = [0.25, 0.8];
+export const GULLY_WALL = 0.45;
+/**
+ * Aux octaves plus larges que CRAG_MIN_WAVELENGTH (m) s'ajoutent des arêtes sans direction, d'amplitude CRAG_AMPLITUDE :
+ * elles découpent les crêtes, que les éperons seuls laisseraient en pyramides. Plus fines, elles feraient des écailles.
+ */
+export const CRAG_MIN_WAVELENGTH = 60;
+export const CRAG_AMPLITUDE = 0.6;
 /**
  * Adoucissement du signe des crêtes : x / sqrt(x² + RIDGE_SIGN_SOFTNESS) plutôt que sign(x) (unités du bruit, au carré).
  * Avec un signe vif, la pente accumulée (donc l'érosion des octaves suivantes) sauterait le long de chaque arête.
@@ -87,6 +109,12 @@ export const CREST_EROSION = 0.1;
 export const WALL_SLOPE = [0.45, 0.9];
 /** Sur les parois, les octaves plus fines que ceci (m) sont retirées du champ de hauteur. */
 export const WALL_DETAIL_WAVELENGTH = 150;
+/**
+ * De même hors des grandes parois, sur les pointes et les arêtes : là où le relief plus large que
+ * WALL_LOCAL_WAVELENGTH (m) a une pente entre ces valeurs, le détail 3D remplace les octaves plus fines.
+ */
+export const WALL_LOCAL_WAVELENGTH = 30;
+export const WALL_LOCAL_SLOPE = [0.65, 1.1];
 
 /** Sous la neige, les octaves plus fines que ceci (m) sont atténuées de SNOW_FLATTENING. */
 export const SNOW_SMOOTH_WAVELENGTH = 60;
@@ -94,6 +122,31 @@ export const SNOW_FLATTENING = 0.85;
 
 /** Longueurs d'onde (m) des octaves du bruit 3D de la roche (couleur et creusement des parois). */
 export const ROCK_WAVELENGTHS = [120, 48, 18, 7, 2.6, 1];
+
+/**
+ * Aspérités des parois, dans l'ombrage seulement : facteurs d'échelle (entiers) des deux dernières octaves de la roche,
+ * prises tour à tour (longueurs d'onde : 1,3 m, 50 cm, 24 et 9 cm), et hauteur relative à la longueur d'onde. Les écailles sont trois fois plus minces dans un sens.
+ */
+export const ROCK_GRAIN_SCALES = [2, 2, 11, 11];
+export const ROCK_GRAIN_RELIEF = 0.07;
+
+// ---------- Sol nu et pierres ----------
+
+/** Octaves du relief (23 m à 9 cm) dont dépendent les nuances et le micro-relief du sol nu, dans l'ombrage seulement. */
+export const GROUND_OCTAVES = [8, 16];
+/** Hauteur de ce micro-relief, relative à la longueur d'onde. */
+export const GROUND_RELIEF = 0.035;
+/**
+ * Pierres des versants, dans l'ombrage seulement : une par cellule au plus, à sept échelles. Octave du relief des plus
+ * grosses (cellules de 5,9 m) ; les suivantes sont deux fois plus petites, dans une grille tournée de 37°.
+ */
+export const STONE_OCTAVE = 10;
+/** Part des cellules occupées à chaque échelle, ajoutée à une densité locale (pente, creux, coulées) : les grosses sont rares. */
+export const STONE_DENSITY = [-0.55, -0.2, 0.2, 0.4, 0.5, 0.55, 0.6];
+/** Rayons extrêmes des pierres, relatifs à leur cellule (le plus grand tient dans une demi-cellule, angles compris). */
+export const STONE_RADIUS = [0.15, 0.45];
+/** Octave du relief dont chaque cellule (23 m) porte une coulée de pierres ou de terre dans la pente. */
+export const STONE_SLIDE_OCTAVE = 8;
 
 // ---------- Dunes ----------
 
@@ -191,6 +244,10 @@ const GLSL_INTS: Record<string, number> = {
   ERG_RIPPLE_OCTAVE,
   ERG_COARSE_RIPPLE_OCTAVE,
   ERG_STREAK_OCTAVE,
+  GROUND_FIRST_OCTAVE: GROUND_OCTAVES[0],
+  GROUND_LAST_OCTAVE: GROUND_OCTAVES[1],
+  STONE_OCTAVE,
+  STONE_SLIDE_OCTAVE,
   MAX_OCTAVES,
   ALPINE_OCTAVES,
   BIOME_COUNT: BIOME_STOPS.length,
@@ -211,7 +268,15 @@ const GLSL_FLOATS: Record<string, number | readonly number[]> = {
   CLIFF_SETBACK,
   STEEP_SLOPE,
   ROCK_ROUGHNESS,
-  RIDGE_WAVELENGTH,
+  SLOPE_ROUGHNESS,
+  SLOPE_WEAR,
+  MOUNTAIN_WEAR_LEVEL,
+  GULLY_MIN_WAVELENGTH,
+  GULLY_FREQUENCY,
+  GULLY_AMPLITUDE,
+  GULLY_WALL,
+  CRAG_MIN_WAVELENGTH,
+  CRAG_AMPLITUDE,
   RIDGE_SIGN_SOFTNESS,
   ALPINE_LEVEL,
   ALPINE_GRADIENT,
@@ -223,9 +288,16 @@ const GLSL_FLOATS: Record<string, number | readonly number[]> = {
   CREST_EROSION,
   WALL_SLOPE,
   WALL_DETAIL_WAVELENGTH,
+  WALL_LOCAL_WAVELENGTH,
+  WALL_LOCAL_SLOPE,
   SNOW_SMOOTH_WAVELENGTH,
   SNOW_FLATTENING,
   ROCK_WAVELENGTHS,
+  ROCK_GRAIN_SCALES,
+  ROCK_GRAIN_RELIEF,
+  GROUND_RELIEF,
+  STONE_DENSITY,
+  STONE_RADIUS,
   DUNE_HEIGHTS: DUNE_LAYERS.map((layer) => layer.height),
   DUNE_SHARE: DUNE_LAYERS.map((layer) => layer.share),
   DUNE_MAX_HEIGHT,

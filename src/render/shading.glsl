@@ -1,7 +1,10 @@
 // ---------- Matériaux et éclairage ----------
 
-// Épaisseur des strates de roche (m)
+// Épaisseur moyenne des strates de roche (m), et combinaison des axes y et z de la première octave de la roche qui la donne
 const float STRATA_THICKNESS = 14.0;
+const vec2 STRATA_AXES = vec2(8.0, 2.0);
+// Écart minimal des points qui donnent la normale du sol, relatif à l'altitude : plus de mille fois l'arrondi des float32
+const float GROUND_PRECISION = 1.5e-4;
 
 // Relief autour d'un point vu depuis la distance t : normale fine (lumière), normale des formes quelques fois plus
 // grandes que le pixel (répartition des matériaux, qui ne doit pas suivre le moindre détail), et cavité, négative
@@ -10,42 +13,57 @@ struct Surface {
   vec3 normal;
   vec3 coarse;
   float cavity;
-  // Altitude au niveau de détail du pixel
+  // Altitude au niveau de détail du pixel, et celle des seules formes de 375 m et plus
   float height;
+  float broadHeight;
+  // Part de paroi, creusée en 3D (0 à 1)
+  float wall;
+  // Part du soleil que laissent passer les pierres, dont le relief n'existe que dans l'ombrage
+  float sunlit;
 };
 
-// Normale et altitude du sol sur trois points à l'échelle d'un pixel : dans un erg, sans détail 3D, elles remplacent les
-// cinq évaluations du cas général. Renvoie faux sur une paroi, où la normale doit suivre ce détail
-bool sandSurface(vec2 x, float t, float octaves, out vec3 normal, out float h) {
+// Normale et altitude du sol sur trois points à l'échelle d'un pixel : dans un erg, hors des parois, elles remplacent les
+// évaluations du cas général
+void sandSurface(vec2 x, float t, Fields fields, float octaves, out vec3 normal, out float h) {
   float e = max(t * pixelAngle, 0.001);
-  vec3 walls;
-  float a = terrain(x + vec2(e, 0.0), octaves, walls.x);
-  float b = terrain(x + vec2(-0.5, 0.8660254) * e, octaves, walls.y);
-  float c = terrain(x + vec2(-0.5, -0.8660254) * e, octaves, walls.z);
+  float a = terrain(x + vec2(e, 0.0), fields, octaves);
+  float b = terrain(x + vec2(-0.5, 0.8660254) * e, fields, octaves);
+  float c = terrain(x + vec2(-0.5, -0.8660254) * e, fields, octaves);
   h = (a + b + c) / 3.0;
   normal = normalize(vec3((b + c - 2.0 * a) / 3.0, e, (c - b) / 1.7320508));
-  return max(walls.x, max(walls.y, walls.z)) <= WALL_SLOPE[0];
 }
 
-// c : climat en p
-Surface surfaceAt(vec3 p, vec3 c, float t) {
+// c : climat en p, d'après les champs de biomes fields
+Surface surfaceAt(vec3 p, Fields fields, vec3 c, float t) {
   Surface s;
   float octaves = lod(t);
-  float h;
-  if (ergWeight(c.y) < 1.0 || !sandSurface(p.xz, t, octaves, s.normal, h)) {
-    s.normal = calcNormal(p, t);
-    h = terrain(p.xz, octaves);
-  }
+  // Tout près, les points qui donnent la normale seraient si voisins que l'arrondi des altitudes la ferait trembler d'une
+  // colonne de pixels à l'autre : elle est prise comme depuis la distance où ils s'écartent assez
+  float tn = max(t, GROUND_PRECISION * abs(p.y) / pixelAngle);
   float coarseOctaves = max(octaves - 3.0, 1.0);
   float e = max(t * lodPixelAngle * 8.0, 0.5);
-  float hc = terrain(p.xz, coarseOctaves);
+  float wallSlope;
+  float hc = terrain(p.xz, c, coarseOctaves, wallSlope);
   s.coarse = normalize(vec3(
-    hc - terrain(p.xz + vec2(e, 0.0), coarseOctaves),
+    hc - terrain(p.xz + vec2(e, 0.0), fields, coarseOctaves),
     e,
-    hc - terrain(p.xz + vec2(0.0, e), coarseOctaves)
+    hc - terrain(p.xz + vec2(0.0, e), fields, coarseOctaves)
   ));
+  // Hors des parois, sans détail 3D, l'altitude est la moyenne de celles qui donnent la normale
+  bool wall = wallSlope > WALL_SLOPE[0];
+  float h;
+  if (!wall && ergWeight(c.y) >= 1.0) {
+    sandSurface(p.xz, tn, fields, min(octaves, lod(tn)), s.normal, h);
+  } else {
+    float meanDistance;
+    s.normal = calcNormal(p, tn, fields, meanDistance);
+    h = wall ? terrain(p.xz, fields, octaves) : p.y - meanDistance;
+  }
   s.cavity = clamp((h - hc) / e, -1.0, 1.0);
   s.height = h;
+  s.wall = smoothstep(WALL_SLOPE[0], WALL_SLOPE[1], wallSlope);
+  s.sunlit = 1.0;
+  s.broadHeight = terrain(p.xz, fields, min(octaves, 4.0));
   return s;
 }
 
@@ -82,37 +100,6 @@ float vegetationNoise(vec2 x, vec2 offset, int first, int last, float gain, floa
     wavelength *= 0.5;
   }
   return a / norm;
-}
-
-// Houppiers : dans chaque cellule de l'octave `octave` du relief, un arbre placé au hasard, présent avec une
-// probabilité qui suit cover (part du sol couverte) : là où elle baisse, le couvert s'éclaircit en bosquets et en
-// arbres isolés de taille normale. Chaque houppier est un dôme lisse de hauteur égale à son rayon ; leur somme forme
-// une canopée bosselée sans arête. Renvoie la hauteur relative de la canopée (0 hors des houppiers, 1 au sommet d'un
-// arbre seul), sa pente, et une valeur aléatoire propre aux arbres, moyennée là où ils se touchent
-vec4 crowns(vec2 x, int octave, float cover) {
-  mat2 jacobian;
-  vec2 q = octaveSpace(x, octave, jacobian);
-  vec2 fl = floor(q);
-  vec2 f = q - fl;
-  uvec2 cell = uvec2(ivec2(fl)) + uOctCell[octave];
-  float presence = min(1.2 * cover, 0.92);
-  float height = 0.0, tint = 0.0;
-  vec2 slope = vec2(0.0);
-  for (int j = -1; j <= 1; j++) {
-    for (int i = -1; i <= 1; i++) {
-      uvec2 c = cell + uvec2(ivec2(i, j));
-      float a = hash(c + uvec2(7919u, 104729u)), b = hash(c + uvec2(65537u, 3571u));
-      if (fract(71.3 * a + 29.1 * b) >= presence) continue;
-      vec2 d = f - vec2(i, j) - 0.2 - 0.6 * vec2(a, b);
-      float r = 0.35 + 0.45 * fract(37.3 * a + 91.7 * b);
-      float h = max(1.0 - dot(d, d) / (r * r), 0.0);
-      height += h * h;
-      slope -= 4.0 * h * d / r;
-      tint += h * h * fract(113.1 * a + 57.9 * b);
-    }
-  }
-  slope = transpose(jacobian) * slope * (uScale / exp2(float(octave)));
-  return vec4(height, slope, height > 0.0 ? tint / height : 0.5);
 }
 
 // ---------- Micro-relief ----------
@@ -346,29 +333,126 @@ vec2 sastrugi(vec2 x, float depthFootprint) {
   return slope;
 }
 
-// Éboulis au pied des pentes : blocs (cellules de 1,5 m) à la densité cover, gravier entre eux. Renvoie la pente et
-// la teinte (multiplicateur de l'albédo)
-vec2 scree(vec2 x, float cover, float depthFootprint, float sideways, out float tint) {
-  tint = 1.0;
+// Pierres d'un versant : ce que l'on voit du sol en un point
+struct Stones {
+  // Part du pixel couverte par des pierres
+  float cover;
+  // Pente des facettes dans le plan du versant, par axe horizontal de ce plan
+  vec2 slope;
+  // Multiplicateur de l'albédo, et part du soleil que laissent passer les pierres voisines
+  float tint;
+  float sunlit;
+};
+
+// Ajoute à `stones`, sous les pierres déjà posées, celles de l'octave `octave` du relief : au plus une par cellule,
+// n'importe où dans la cellule, présente là où `density` dépasse un seuil tiré au hasard. Beaucoup de petites, peu de
+// grosses. Chacune est un polyèdre convexe, minimum de huit plans d'orientations tirées au hasard : quatre flancs raides
+// et quatre facettes de dessus, dont le contour est un polygone irrégulier. Elle est mesurée dans le plan du versant de
+// normale `ground`, d'où une forme sans étirement quelle que soit la pente. Son ombre sur le sol est exacte pour un sol
+// plan, mais écourtée pour rester dans les cellules visitées. sun : direction du soleil dans le plan du versant
+// (unitaire), et tangente de sa hauteur au-dessus de ce plan
+void addStones(vec2 x, int octave, float density, vec3 ground, vec3 sun, float footprint, inout Stones stones) {
+  float cell = uScale / exp2(float(octave));
+  float pixel = footprint / cell;
+  if (density <= 0.0 || stones.cover > 0.99 || 2.0 * STONE_RADIUS[1] < 2.0 * pixel) return;
+  mat2 jacobian;
+  vec2 q = octaveSpace(x, octave, jacobian) - 0.5;
+  // Rotation du sol vers l'espace de l'octave
+  mat2 turn = cell * jacobian;
+  vec2 down = turn * ground.xz;
+  vec2 light = turn * sun.xy;
+  float stretch = 1.0 / (ground.y * (1.0 + ground.y));
+  vec2 fl = floor(q);
+  vec2 f = q - fl + 0.5;
+  uvec2 base = uvec2(ivec2(fl)) + uOctCell[octave] + 7919u;
+  float best = 0.0, cover = 0.0, tint = 1.0, shade = 0.0, contact = 0.0;
   vec2 slope = vec2(0.0);
-  const int BLOCK_OCTAVE = 12;
-  float cell = uScale / exp2(float(BLOCK_OCTAVE));
-  float blockFade = smoothstep(2.0 * depthFootprint, 4.0 * depthFootprint, cell) * sideways;
-  if (blockFade > 0.0 && cover > 0.0) {
-    vec4 block = crowns(x, BLOCK_OCTAVE, cover);
-    float inside = smoothstep(0.0, 0.2, block.x);
-    tint = mix(1.0, mix(0.75, (0.8 + 0.5 * block.w) * (0.9 + 0.15 * min(block.x, 1.0)), inside), blockFade);
-    slope += blockFade * 0.5 * inside * block.yz;
+  // Une pierre ne dépasse pas une demi-cellule autour de son centre : quatre cellules suffisent
+  for (int k = 0; k < 4; k++) {
+    ivec2 corner = ivec2(k & 1, k >> 1);
+    uint bits = hashBits(base + uvec2(corner));
+    vec4 r = randomBytes(bits);
+    // La pierre rapetisse au bord des plaques au lieu d'y être tranchée
+    float grow = smoothstep(0.0, 0.15, density - r.w);
+    if (grow <= 0.0) continue;
+    float radius = grow * mix(STONE_RADIUS[0], STONE_RADIUS[1], r.z * r.z);
+    float fade = smoothstep(2.0 * pixel, 4.0 * pixel, 2.0 * radius);
+    vec2 d = f - vec2(corner) - r.xy;
+    d += stretch * dot(d, down) * down;
+    if (fade <= 0.0 || dot(d, d) > 0.25) continue;
+    vec4 a = randomBytes(hashBits(uvec2(bits, 40503u)));
+    vec4 b = fract(a.yzwx * 7.0 + a * 3.0);
+    vec4 angle = 6.2831853 * r.w * 97.0 + vec4(0.0, 1.45, 3.0, 4.6) + 0.75 * a;
+    vec4 c = cos(angle), s = sin(angle);
+    // Plans hauteur = top - dot(d, g) : flancs, puis facettes de dessus tournées d'un huitième de tour
+    vec4 steepness = 1.0 + 1.6 * b;
+    vec4 gx = c * steepness, gy = s * steepness;
+    vec4 top = radius * mix(vec4(0.5), vec4(0.8), a.wzyx) * steepness;
+    vec4 tilt = 0.1 + 0.6 * a * a.yzwx;
+    vec4 hx = 0.707 * (c - s) * tilt, hy = 0.707 * (c + s) * tilt;
+    vec4 lid = radius * (0.3 + 0.35 * b.zwxy);
+    vec4 side = top - d.x * gx - d.y * gy;
+    vec4 roof = lid - d.x * hx - d.y * hy;
+    float sideMin = min(min(side.x, side.y), min(side.z, side.w));
+    float roofMin = min(min(roof.x, roof.y), min(roof.z, roof.w));
+    float h = min(sideMin, roofMin);
+    if (h > best) {
+      best = h;
+      cover = fade * smoothstep(0.0, 1.5 * pixel, h);
+      vec4 pick = sideMin < roofMin ? vec4(equal(side, vec4(sideMin))) : vec4(equal(roof, vec4(roofMin)));
+      slope = sideMin < roofMin ? vec2(dot(pick, gx), dot(pick, gy)) : vec2(dot(pick, hx), dot(pick, hy));
+      // Teinte propre à la pierre, ramenée à celle du sol par la poussière au pied, puis lumière du ciel, qui donne du
+      // volume même à l'ombre : plus vive du côté du soleil, plus faible sur les flancs et vers le bas
+      float foot = smoothstep(0.0, 0.5 * radius, h);
+      tint = mix(1.0, 0.7 + 0.6 * a.x, 0.3 + 0.7 * foot) * (0.8 + 0.25 * dot(pick, a.yzwx))
+        * (1.0 + 0.45 * dot(slope, light) * inversesqrt(1.0 + dot(slope, slope))) * (0.88 + 0.12 * foot);
+    }
+    // Occlusion du sol au contact de la pierre, surtout du côté opposé au soleil
+    float near = smoothstep(-0.7 * radius, 0.0, h);
+    contact = max(contact, fade * near * near * (0.5 - 0.5 * dot(d, light) * inversesqrt(dot(d, d) + 1e-6)));
+    // Ombre : le rayon vers le soleil passe sous tous les plans entre les distances from et to
+    float height = max(sun.z, 0.6 * radius / (0.5 - radius));
+    vec4 sideRate = light.x * gx + light.y * gy + height;
+    vec4 roofRate = light.x * hx + light.y * hy + height;
+    vec4 sideHit = side / sideRate;
+    vec4 roofHit = roof / roofRate;
+    vec4 exits = min(mix(sideHit, vec4(1e3), lessThan(sideRate, vec4(0.0))), mix(roofHit, vec4(1e3), lessThan(roofRate, vec4(0.0))));
+    vec4 entries = max(mix(vec4(0.0), sideHit, lessThan(sideRate, vec4(0.0))), mix(vec4(0.0), roofHit, lessThan(roofRate, vec4(0.0))));
+    float from = max(max(entries.x, entries.y), max(entries.z, entries.w));
+    float to = min(min(exits.x, exits.y), min(exits.z, exits.w));
+    shade = max(shade, fade * smoothstep(0.0, 0.25 * radius, to - from));
   }
-  float gravel = uScale / exp2(14.0);
-  float gravelFade = smoothstep(2.0 * depthFootprint, 4.0 * depthFootprint, gravel);
-  if (gravelFade > 0.0) {
-    vec3 n = streakNoise(x, 14, vec2(3.3, 9.1), uvec2(1u));
-    vec3 m = streakNoise(x, 14, vec2(-6.7, 1.3), uvec2(2u));
-    tint *= 1.0 + gravelFade * (0.12 * n.x + 0.08 * m.x);
-    slope += gravelFade * 0.04 * gravel * (n.yz + 0.5 * m.yz);
+  float room = 1.0 - stones.cover;
+  // slope est l'opposé du gradient de la hauteur
+  stones.slope -= room * cover * (transpose(turn) * slope);
+  stones.tint *= mix(1.0, mix(1.0 - 0.4 * contact, tint, cover), room);
+  stones.sunlit *= 1.0 - room * (1.0 - cover) * shade;
+  stones.cover += room * cover;
+}
+
+// Sol nu : bosses et mottes de terre, de 23 m à 9 cm. Renvoie (nuance, pente), et dans `patches` la nuance des deux plus
+// grandes échelles, assez larges pour répartir les pierres sans les découper
+vec3 bareGround(vec2 x, float footprint, out float patches) {
+  vec2 q = x / uScale;
+  mat2 jacobian = mat2(1.0 / uScale);
+  float wavelength = uScale;
+  vec3 ground = vec3(0.0);
+  patches = 0.0;
+  for (int i = 0; i <= GROUND_LAST_OCTAVE; i++) {
+    if (i >= GROUND_FIRST_OCTAVE) {
+      float fade = smoothstep(2.0 * footprint, 4.0 * footprint, wavelength);
+      if (fade <= 0.0) break;
+      vec3 n = hybridNoised(uOctFrac[i] + q + vec2(12.6, -33.7), uOctCell[i], 0.8);
+      // Bosses marquées, creux presque plats : le pied des bosses fait une rupture de pente, sans quoi le sol paraît flou
+      n *= n.x > 0.0 ? 1.5 : 0.4;
+      ground += fade * vec3(n.x - 0.13, GROUND_RELIEF * wavelength * (transpose(jacobian) * n.yz));
+      if (i < GROUND_FIRST_OCTAVE + 2) patches = ground.x;
+    }
+    q = 2.0 * (M2 * q);
+    jacobian = 2.0 * (M2 * jacobian);
+    wavelength *= 0.5;
   }
-  return slope;
+  return ground;
 }
 
 // Gravier du reg : grains arrondis de 10 cm et moins, sommets d'un bruit plus ou moins serrés par plaques. Renvoie la
@@ -395,6 +479,105 @@ vec2 regGravel(vec2 x, float depthFootprint, out float tint) {
 // Équivalent 3D de colorVariation pour les pentes raides (octaves de 120 m et 48 m du bruit de la roche)
 float rockVariation(vec3 p) {
   return 0.65 * gradientNoise3(rockSpace(p, 0) + 0.25, uRockCell[0]) + 0.35 * gradientNoise3(rockSpace(p, 1) + 0.25, uRockCell[1]);
+}
+
+// ---------- Matière de la roche ----------
+
+// Bruit de gradient 3D et son gradient, environ dans [-1, 1] : (gradient, valeur)
+vec4 grainNoise(vec3 x, uvec3 cell) {
+  vec3 fl = floor(x);
+  vec3 f = x - fl;
+  uvec3 i = uvec3(ivec3(fl)) + cell;
+  vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  vec3 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+  // Sommets de la cellule : (x, y) dans l'ordre 00, 10, 01, 11, à chacun des deux étages en z
+  uvec4 column = uvec4(i.x, i.x + 1u, i.x, i.x + 1u) ^ (uvec4(i.y, i.y, i.y + 1u, i.y + 1u) * 2654435761u);
+  uvec4 h0 = hashBits4(column, uvec4(i.z)), h1 = hashBits4(column, uvec4(i.z + 1u));
+  vec4 fx = vec4(f.x, f.x - 1.0, f.x, f.x - 1.0), fy = vec4(f.yy, f.yy - 1.0);
+  vec4 x0 = randomByte(h0, 1), y0 = randomByte(h0, 2), z0 = randomByte(h0, 3);
+  vec4 x1 = randomByte(h1, 1), y1 = randomByte(h1, 2), z1 = randomByte(h1, 3);
+  vec4 v0 = x0 * fx + y0 * fy + z0 * f.z, v1 = x1 * fx + y1 * fy + z1 * (f.z - 1.0);
+  vec4 v = mix(v0, v1, u.z);
+  vec2 a = vec2(1.0 - u.x, u.x), b = vec2(1.0 - u.y, u.y);
+  vec4 w = vec4(a * b.x, a * b.y);
+  vec3 grad = vec3(dot(w, mix(x0, x1, u.z)), dot(w, mix(y0, y1, u.z)), dot(w, mix(z0, z1, u.z)));
+  grad += du * vec3(dot(vec4(-b.x, b.x, -b.y, b.y), v), dot(vec4(-a, a), v), dot(w, v1 - v0));
+  return 1.5 * vec4(grad, dot(w, v));
+}
+
+// Aspérités d'une paroi à l'échelle `scale` (entiers : elles restent attachées au sol) de l'octave i de la roche, une
+// échelle par axe pour des écailles plutôt que des bosses ; warp les décale, sans quoi elles se rangeraient en files :
+// (gradient par mètre d'une hauteur en m relative à la longueur d'onde, valeur)
+vec4 rockGrain(vec3 p, int i, uvec3 scale, float warp) {
+  vec3 k = vec3(scale);
+  vec4 n = grainNoise(k * (rockSpace(p, i) + 0.31) + warp * vec3(2.3, -3.1, 2.7), uRockCell[i] * scale);
+  return vec4((n.xyz * k / k.x) * uRockRot[i], n.w);
+}
+
+// Matière d'une paroi vue de près : aspérités et éclats (ROCK_GRAIN_SCALES), teinte propre à chaque face, oxydation,
+// coulures et poussière. weight : part de roche nue. Modifie la teinte, renvoie la pente (3D) des aspérités
+vec3 rockMatter(vec3 p, vec3 normal, float stain, float footprint, float weight, inout vec3 col) {
+  vec3 bumps = vec3(0.0);
+  float large = 0.0;
+  for (int i = 0; i < ROCK_GRAIN_SCALES.length(); i++) {
+    int octave = ROCK_OCTAVES - 2 + (i & 1);
+    float wavelength = ROCK_WAVELENGTHS[octave] / float(ROCK_GRAIN_SCALES[i]);
+    float fade = smoothstep(2.0 * footprint, 4.0 * footprint, wavelength);
+    if (fade <= 0.0) break;
+    // Les écailles sont trois fois plus fines que longues
+    vec4 n = rockGrain(p, octave, uint(ROCK_GRAIN_SCALES[i]) * uvec3(1u, 3u, 2u), stain + 0.5 * large);
+    if (i == 0) large = fade * n.w;
+    // Éclats en saillie sur une face presque lisse ; les plus petits, par plaques, laissent des faces unies entre elles
+    float rough = i == 0 ? 1.0 : 0.35 + 0.95 * smoothstep(-0.25, 0.45, large + 0.5 * stain);
+    float chip = fade * (n.w > 0.0 ? 1.3 : 0.35) * rough;
+    bumps += chip * n.xyz;
+    col *= 1.0 + weight * 0.16 * chip * n.w;
+  }
+  // Teinte propre à l'orientation de la face, donc à chaque bloc
+  float blockFade = rockFade(3, footprint);
+  if (blockFade > 0.0) {
+    float face = sin(dot(normal, vec3(7.3, 4.1, -8.7)) + 3.0 * stain);
+    float ledge = smoothstep(0.7, 0.92, normal.y);
+    // Coulures : bruit étiré dans la hauteur, sur les faces raides
+    float streak = rockGrain(vec3(p.x, 0.07 * p.y, p.z), 4, uvec3(2u), 0.0).w;
+    float fall = rockFade(4, 2.0 * footprint) * (1.0 - smoothstep(0.35, 0.7, normal.y)) * smoothstep(0.05, 0.5, streak + 0.5 * stain);
+    float rust = smoothstep(0.0, 0.7, stain + 0.35 * large + 0.25 * face);
+    vec3 tint = (1.0 + 0.13 * face) * mix(vec3(1.0), vec3(1.2, 0.96, 0.74), 0.7 * rust) * (1.0 - 0.3 * fall);
+    // Poussière claire sur les replats
+    tint = mix(tint, vec3(1.22, 1.14, 1.02), 0.6 * ledge * (1.0 - smoothstep(-0.2, 0.35, large)));
+    col *= mix(vec3(1.0), tint, weight * blockFade);
+  }
+  return ROCK_GRAIN_RELIEF * weight * bumps;
+}
+
+// Position dans la pile des strates : plans parallèles inclinés d'environ 15°, espacés de STRATA_THICKNESS en moyenne.
+// Combinaison entière des axes de la première octave de la roche : elle reste attachée au sol loin de l'origine. Renvoie la
+// position dans la strate (dans [0, 1[) et son numéro ; shift, en strates, la déforme
+float strataPhase(vec3 p, float shift, out uint bed) {
+  float x = dot(STRATA_AXES, rockSpace(p, 0).yz) + shift;
+  float fl = floor(x);
+  bed = uint(int(fl)) + uvec2(STRATA_AXES).x * uRockCell[0].y + uvec2(STRATA_AXES).y * uRockCell[0].z;
+  return x - fl;
+}
+
+// Teinte relative des strates, dans [-1, 1] : un banc massif, souvent de la teinte de la roche, puis un paquet de lits
+// minces plus ou moins contrastés, tous d'épaisseurs tirées au hasard
+float strataTone(vec3 p, float shift, float footprint) {
+  uint bed;
+  float x = strataPhase(p, shift, bed);
+  vec4 r = randomBytes(hashBits(uvec2(bed, 7919u)));
+  vec4 q = randomBytes(hashBits(uvec2(bed, 104729u)));
+  float massive = 2.0 * r.x - 1.0;
+  massive *= abs(massive);
+  float top = mix(0.3, 1.15, r.y);
+  if (x < top) return massive;
+  // Lits minces de largeurs inégales : leur numéro croît par à-coups
+  float count = 2.0 + floor(5.0 * r.z);
+  float y = (x - top) / (1.0 - top);
+  float lit = floor(count * (y + 0.12 * sin(6.2831853 * (y + q.x))));
+  float tone = 2.0 * hash(uvec2(bed, uint(int(lit) + 31))) - 1.0;
+  float fade = smoothstep(2.0 * footprint, 4.0 * footprint, STRATA_THICKNESS * (1.0 - top) / count);
+  return mix(massive, tone, fade * (0.3 + 0.7 * q.y));
 }
 
 vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
@@ -424,43 +607,41 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
   }
   // Sous une couche de sable complète, ni roche ni végétation ne se voient
   bool buried = erg >= 1.0 && dunes >= 1.0;
-  float steepVariation = buried && p.y + 400.0 < uSnow ? 0.0 : rockVariation(p);
+  float steepVariation = (buried || steep <= 0.0) && p.y + 400.0 < uSnow ? 0.0 : rockVariation(p);
   vec3 col = vec3(0.0);
-  vec2 micro = vec2(0.0);
+  vec3 micro = vec3(0.0);
   if (!buried) {
     float variation = mix(flatVariation, steepVariation, steep);
     // Creux et bosses de 375 m et moins, à toute distance : positif dans les vallons, négatif sur les croupes
-    float valley = clamp((terrain(p.xz, min(lod(t), 4.0)) - s.height) / 30.0, -1.0, 1.0);
+    float valley = clamp((s.broadHeight - s.height) / 30.0, -1.0, 1.0);
 
     // Roche : gris froid en climat tempéré (sol nu plus brun hors des pentes raides), brun-rouge en climat aride,
     // tachée à plusieurs échelles
-    float tone = clamp(0.5 + 0.35 * variation + 0.35 * rockStain(p, footprint), 0.0, 1.0);
+    float stain = rockStain(p, footprint);
+    float tone = clamp(0.5 + 0.35 * variation + 0.35 * stain, 0.0, 1.0);
     col = mix(
       mix(vec3(0.065, 0.068, 0.068), vec3(0.17, 0.17, 0.165), tone) * mix(vec3(0.8, 0.77, 0.72), vec3(1.0), steep),
       mix(vec3(0.2, 0.1, 0.055), vec3(0.36, 0.2, 0.11), tone),
       desert
     );
 
-    // Strates sur les pentes raides : bandes de teintes différentes, légèrement inclinées et ondulées,
-    // effacées quand elles deviennent plus fines que quelques pixels
-    float strataPhase = (p.y + 25.0 * steepVariation) / STRATA_THICKNESS;
-    float layer = fract(sin(floor(strataPhase) * 12.9898) * 43758.5453);
-    float edge = smoothstep(0.0, 0.15, fract(strataPhase)) * smoothstep(1.0, 0.85, fract(strataPhase));
-    vec3 strataTint = mix(vec3(0.85, 0.87, 0.9), vec3(1.1, 1.03, 0.92), layer) * (0.88 + 0.12 * edge);
-    col *= mix(vec3(1.0), strataTint, steep * smoothstep(2.0 * footprint, 6.0 * footprint, STRATA_THICKNESS));
+    // Strates sur les pentes raides, absentes par endroits, et cachées par les débris là où la paroi s'adoucit
+    float bedding = steep * smoothstep(-0.25, 0.3, steepVariation) * (1.0 - smoothstep(0.6, 0.85, s.normal.y))
+      * smoothstep(2.0 * footprint, 6.0 * footprint, STRATA_THICKNESS);
+    if (bedding > 0.0) {
+      float bed = bedding * strataTone(p, 0.35 * steepVariation + 0.25 * stain, footprint);
+      col *= 1.0 + bed * vec3(0.32, 0.27, 0.2);
+    }
+
+    // Roche nue des parois, matière comprise
+    float rocky = max(steep, s.wall);
+    if (rocky > 0.0) micro = rockMatter(p, s.normal, stain, sqrt(footprint * depthFootprint), rocky, col);
 
     // Lichens : taches gris-vert sur la roche tempérée, sous la limite de la végétation
-    float lichen = smoothstep(-0.1, 0.4, rockVariation(p + 31.7)) * (1.0 - desert)
-      * (1.0 - smoothstep(uVegetation, uVegetation + 800.0, p.y));
-    col *= mix(vec3(1.0), vec3(0.8, 0.9, 0.72), 0.6 * lichen);
-
-    // Éboulis : gravier sur le sol nu hors des parois, blocs au pied des pentes et dans les creux
-    float bare = 1.0 - steep;
-    if (bare > 0.0) {
-      float blocks = bare * clamp(1.5 * smoothstep(0.04, 0.2, 1.0 - s.coarse.y) + 0.5 * valley - s.cavity, 0.0, 0.8);
-      float tint;
-      micro = bare * scree(p.xz, blocks, depthFootprint, sideways, tint);
-      col *= mix(1.0, tint, bare);
+    float lichen = (1.0 - desert) * (1.0 - smoothstep(uVegetation, uVegetation + 800.0, p.y));
+    if (lichen > 0.0) {
+      lichen *= smoothstep(-0.1, 0.4, rockVariation(p + 31.7));
+      col *= mix(vec3(1.0), vec3(0.8, 0.9, 0.72), 0.6 * lichen);
     }
 
     // Végétation : là où les formes (et non le détail du pixel) sont peu pentues, davantage dans les creux,
@@ -469,31 +650,72 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
     float vegetation = smoothstep(0.8, 0.93, gentle) * (1.0 - smoothstep(0.2, 1.0, desert))
       * (1.0 - smoothstep(uVegetation - 200.0, uVegetation + 200.0, p.y + variation * 250.0));
 
-    // Herbe : teinte qui varie doucement de quelques mètres à quelques centaines (frais, sec, plus sombre), touffes
-    // de 6 m à 70 cm et brins de 40 cm à 2 cm, effacés selon l'empreinte en profondeur
-    float patches = (0.5 + 0.5 * sideways) * vegetationNoise(p.xz, vec2(-41.7, 23.9), 8, 12, 0.6, depthFootprint);
-    float tufts = sideways * vegetationNoise(p.xz, vec2(5.3, 61.2), 10, 13, 0.8, depthFootprint);
-    float blades = sideways * vegetationNoise(p.xz, vec2(-12.7, 44.1), 14, 18, 1.0, depthFootprint);
-    float dryness = clamp(0.5 + 0.45 * flatVariation + 0.35 * patches + 0.3 * tufts + 0.3 * blades, 0.0, 1.0);
-    vec3 grass = mix(vec3(0.075, 0.115, 0.04), vec3(0.15, 0.15, 0.07), dryness);
-    grass *= 1.0 + 0.4 * tufts + 0.8 * blades;
-    // Vers le désert, l'herbe sèche en steppe paille plutôt que de se mêler au sol brun
-    grass = mix(grass, vec3(0.2, 0.16, 0.075) * (1.0 + 0.3 * tufts), smoothstep(0.0, 0.5, desert));
+    // Sol nu hors des parois : terre et cailloutis, semés de pierres en plaques et en coulées dans la pente, plus
+    // grosses et plus nombreuses au pied des versants et dans les creux
+    float bare = vegetation < 1.0 ? 1.0 - steep : 0.0;
+    if (bare > 0.0) {
+      // Empreinte moyenne : les pierres ont du relief, vues de biais elles s'écrasent moins que le sol
+      float stoneFootprint = sqrt(footprint * depthFootprint);
+      float patches;
+      vec3 ground = bareGround(p.xz, depthFootprint, patches);
+      float slide = 0.0;
+      float slideCell = uScale / exp2(float(STONE_SLIDE_OCTAVE));
+      float slideFade = smoothstep(2.0 * depthFootprint, 4.0 * depthFootprint, 0.25 * slideCell);
+      float incline = smoothstep(0.03, 0.15, 1.0 - s.coarse.y);
+      if (slideFade * incline > 0.0) {
+        vec2 across;
+        slide = slideFade * incline * avalancheStreaks(p.xz, STONE_SLIDE_OCTAVE, normalize(s.coarse.xz + 1e-5), across).x;
+      }
+      // Vers les parois et sous l'herbe, les pierres rapetissent et disparaissent, sans devenir transparentes
+      float density = 0.1 - 1.8 * steep - s.wall - 1.5 * vegetation * vegetation + 0.6 * incline + 0.25 * valley + 1.4 * slide + patches
+        // Ni sur une face raide du détail, où elles s'étireraient en dents
+        - 2.5 * (1.0 - smoothstep(0.5, 0.72, s.normal.y));
+      Stones stones = Stones(0.0, vec2(0.0), 1.0, 1.0);
+      // Soleil dans le plan du versant, repéré par ses axes horizontaux redressés
+      float sunHeight = dot(uSunDir, s.coarse);
+      vec2 sunPlane = uSunDir.xz - s.coarse.xz * (uSunDir.y + sunHeight) / (1.0 + s.coarse.y);
+      vec3 sun = vec3(normalize(sunPlane + 1e-5), max(sunHeight, 0.0) / max(length(sunPlane), 1e-3));
+      for (int i = 0; i < STONE_DENSITY.length(); i++) {
+        addStones(p.xz, STONE_OCTAVE + i, min(density + STONE_DENSITY[i], 1.0), s.coarse, sun, stoneFootprint, stones);
+      }
+      bare *= 1.0 - s.wall;
+      col *= (1.0 + bare * (0.1 * ground.x + 0.2 * slide)) * stones.tint;
+      // Pente dans le plan du versant, ramenée en 3D
+      vec2 g = sideways * stones.slope + bare * (1.0 - stones.cover) * ground.yz;
+      float rise = dot(s.coarse.xz, g);
+      g -= s.coarse.xz * rise / (1.0 + s.coarse.y);
+      micro = (1.0 - stones.cover) * micro + vec3(g.x, -rise, g.y);
+      s.sunlit = mix(1.0, stones.sunlit, sideways);
+      // Celles qui restent dépassent de l'herbe
+      vegetation *= 1.0 - stones.cover;
+    }
 
-    // Forêt : massifs dont la couverture varie selon les régions, plutôt dans les vallons et sur les versants
-    // que sur les croupes, aux lisières découpées
-    float region = vegetationNoise(p.xz, vec2(-73.1, 12.4), 1, 2, 0.6, depthFootprint);
-    float edges = vegetationNoise(p.xz, vec2(31.9, -57.3), 4, 10, 0.6, depthFootprint);
-    float hillside = smoothstep(0.995, 0.93, s.coarse.y);
-    float woods = 0.6 * edges + region + 0.5 * valley + 0.2 * hillside - 0.25;
-    float forest = 0.7 * smoothstep(0.0, 0.15, woods) * (1.0 - smoothstep(uVegetation - 600.0, uVegetation - 200.0, p.y));
-    grass = mix(grass, vec3(0.055, 0.08, 0.037) * (1.0 + 0.3 * edges), forest);
-    col = mix(col, grass, vegetation);
-    // Touffes en relief hors forêt, leurs sommets plus clairs
     if (vegetation > 0.0) {
-      vec3 tufts = sideways * (1.0 - forest) * grassTufts(p.xz, depthFootprint);
-      col *= 1.0 + 0.25 * vegetation * tufts.x;
-      micro = mix(micro, tufts.yz, vegetation);
+      // Herbe : teinte qui varie doucement de quelques mètres à quelques centaines (frais, sec, plus sombre), touffes
+      // de 6 m à 70 cm et brins de 40 cm à 2 cm, effacés selon l'empreinte en profondeur
+      float patches = (0.5 + 0.5 * sideways) * vegetationNoise(p.xz, vec2(-41.7, 23.9), 8, 12, 0.6, depthFootprint);
+      float tufts = sideways * vegetationNoise(p.xz, vec2(5.3, 61.2), 10, 13, 0.8, depthFootprint);
+      float blades = sideways * vegetationNoise(p.xz, vec2(-12.7, 44.1), 14, 18, 1.0, depthFootprint);
+      float dryness = clamp(0.5 + 0.45 * flatVariation + 0.35 * patches + 0.3 * tufts + 0.3 * blades, 0.0, 1.0);
+      vec3 grass = mix(vec3(0.075, 0.115, 0.04), vec3(0.15, 0.15, 0.07), dryness);
+      grass *= 1.0 + 0.4 * tufts + 0.8 * blades;
+      // Vers le désert, l'herbe sèche en steppe paille plutôt que de se mêler au sol brun
+      grass = mix(grass, vec3(0.2, 0.16, 0.075) * (1.0 + 0.3 * tufts), smoothstep(0.0, 0.5, desert));
+
+      // Forêt : massifs dont la couverture varie selon les régions, plutôt dans les vallons et sur les versants
+      // que sur les croupes, aux lisières découpées
+      float region = vegetationNoise(p.xz, vec2(-73.1, 12.4), 1, 2, 0.6, depthFootprint);
+      float edges = vegetationNoise(p.xz, vec2(31.9, -57.3), 4, 10, 0.6, depthFootprint);
+      float hillside = smoothstep(0.995, 0.93, s.coarse.y);
+      float woods = 0.6 * edges + region + 0.5 * valley + 0.2 * hillside - 0.25;
+      float forest = 0.7 * smoothstep(0.0, 0.15, woods) * (1.0 - smoothstep(uVegetation - 600.0, uVegetation - 200.0, p.y));
+      grass = mix(grass, vec3(0.055, 0.08, 0.037) * (1.0 + 0.3 * edges), forest);
+      col = mix(col, grass, vegetation);
+      // Touffes en relief hors forêt, leurs sommets plus clairs
+      vec3 bumps = sideways * (1.0 - forest) * grassTufts(p.xz, depthFootprint);
+      col *= 1.0 + 0.25 * vegetation * bumps.x;
+      micro = mix(micro, vec3(bumps.y, 0.0, bumps.z), vegetation);
+      s.sunlit = mix(s.sunlit, 1.0, vegetation);
     }
   }
 
@@ -512,9 +734,10 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
     float gravel = vegetationNoise(p.xz, vec2(-19.3, 6.8), 9, 13, 0.8, depthFootprint);
     float dust = smoothstep(-0.4, 0.9, sandVariation - 0.6 * gravel);
     col = mix(col, mix(REG_COLOR * (1.0 + 0.35 * gravel), ERG_BACK_COLOR, 0.45 * dust) * tint, 0.9 * reg);
-    micro += reg * gravelSlope;
+    micro.xz += reg * gravelSlope;
   }
   micro *= 1.0 - sand;
+  s.sunlit = mix(s.sunlit, 1.0, sand);
   if (sand > 0.0) {
     vec3 sandColor = vec3(0.0);
     if (erg < 1.0) {
@@ -525,7 +748,7 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
       if (rippleFade > 0.0) {
         vec3 ripple = sandRipples(p.xz, rippleFade * mix(0.4, 1.0, smoothstep(0.8, 0.9, s.normal.y)));
         sandColor *= 1.0 + 0.06 * ripple.x;
-        micro += sand * (1.0 - erg) * ripple.yz;
+        micro.xz += sand * (1.0 - erg) * ripple.yz;
       }
     }
     if (erg > 0.0) {
@@ -534,7 +757,7 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
       vec3 detail = ergDetail(p.xz, s.coarse, normalize(view.xz + 1e-6), footprint, depthFootprint, lee);
       vec3 ergColor = mix(ERG_BACK_COLOR, ERG_LEE_COLOR, lee) * (0.95 + 0.13 * sandVariation) * (1.0 + detail.x);
       sandColor = mix(sandColor, ergColor, erg);
-      micro += sand * erg * detail.yz;
+      micro.xz += sand * erg * detail.yz;
     }
     col = mix(col, sandColor, sand);
   }
@@ -562,19 +785,22 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
   }
   // Sastrugi sur la neige peu pentue
   if (snow > 0.0) {
-    micro = mix(micro, smoothstep(0.75, 0.9, s.coarse.y) * sastrugi(p.xz, depthFootprint), snow);
+    vec2 crests = smoothstep(0.75, 0.9, s.coarse.y) * sastrugi(p.xz, depthFootprint);
+    micro = mix(micro, vec3(crests.x, 0.0, crests.y), snow);
+    s.sunlit = mix(s.sunlit, 1.0, snow);
   }
-  s.normal = normalize(s.normal - vec3(micro.x, 0.0, micro.y));
+  s.normal = normalize(s.normal - micro);
   return mix(col, vec3(0.85, 0.88, 0.92), snow);
 }
 
 vec3 shadeTerrain(vec3 p, float t, int shadowSteps) {
-  vec3 c = climate(p.xz);
-  Surface s = surfaceAt(p, c, t);
+  Fields fields = fieldsAt(p.xz);
+  vec3 c = climate(fields.value);
+  Surface s = surfaceAt(p, fields, c, t);
   vec3 albedo = terrainAlbedo(p, c, s, t);
   vec3 n = s.normal;
-  float dif = max(dot(n, uSunDir), 0.0);
-  float shadow = dif > 0.0 ? softShadow(p + n * max(0.05, t * pixelAngle * 2.0), uSunDir, t, shadowSteps) : 0.0;
+  float dif = max(dot(n, uSunDir), 0.0) * s.sunlit;
+  float shadow = dif > 0.0 ? softShadow(p + n * max(0.05, t * pixelAngle * 2.0), uSunDir, t, shadowSteps, fields) : 0.0;
   // Les creux reçoivent moins de ciel et de lumière renvoyée
   float occlusion = clamp(1.0 + 0.6 * s.cavity, 0.55, 1.0);
   vec3 skyLight = skyIrradiance(p.y, n) * occlusion;
@@ -630,7 +856,7 @@ vec3 shadeWater(vec3 p, vec3 rd, float t) {
   if (tr > 0.0) {
     reflection = applyFog(shadeTerrain(hit, t + tr, preview ? 0 : 24), p, hit, 0.0);
   }
-  float shadow = preview ? 1.0 : softShadow(p, uSunDir, t, 16);
+  float shadow = preview ? 1.0 : softShadow(p, uSunDir, t, 16, fieldsAt(p.xz));
 
   // Reflet du soleil (GGX), d'autant plus diffus que l'eau est loin et que ses rides ne sont plus résolues
   float roughness = clamp(0.06 + t * lodPixelAngle * 0.03, 0.06, 0.35);

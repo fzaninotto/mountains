@@ -1,29 +1,57 @@
 // ---------- Biomes, falaises et dunes ----------
-// fBm d'un champ de biomes (0 : continent, 1 : aridité, 2 : chaînes de montagnes, 3 : îles), environ dans [-1, 1]
-float fieldNoise(vec2 x, int field) {
+// fBm d'un champ de biomes (0 : continent, 1 : aridité, 2 : chaînes de montagnes, 3 : îles), environ dans [-1, 1], et
+// son gradient (par mètre)
+vec3 fieldNoise(vec2 x, int field) {
   vec2 q = x / (uBiomeScale * FIELD_RATIO[field]);
-  float a = 0.0, b = 1.0, norm = 0.0;
+  mat2 jacobian = mat2(1.0 / (uBiomeScale * FIELD_RATIO[field]));
+  vec3 a = vec3(0.0);
+  float b = 1.0, norm = 0.0;
   for (int i = 0; i < FIELD_OCTAVES; i++) {
     int k = field * FIELD_OCTAVES + i;
-    a += b * noised(uFieldFrac[k] + q, uFieldCell[k]).x;
+    vec3 n = noised(uFieldFrac[k] + q, uFieldCell[k]);
+    a += b * vec3(n.x, transpose(jacobian) * n.yz);
     norm += b;
     b *= 0.5;
     q = 2.0 * (M2 * q);
+    jacobian = 2.0 * (M2 * jacobian);
   }
   return a / norm;
 }
 
-// (niveau de relief, poids du désert, poids des falaises).
+// Champs de biomes (continent, aridité, chaînes, îles) au point x, et leurs dérivées selon x et z. Ils ne varient qu'à
+// l'échelle du kilomètre, mais coûtent autant que toutes les octaves du relief : un développement au premier ordre les
+// donne autour de x (fieldsNear), pour les évaluations voisines d'un même rayon ou d'une même normale
+struct Fields {
+  vec2 x;
+  vec4 value;
+  vec4 dx;
+  vec4 dz;
+};
+
+Fields fieldsAt(vec2 x) {
+  vec3 continent = fieldNoise(x, 0);
+  vec3 dryness = fieldNoise(x, 1);
+  // Les deux premiers champs ondulent les chaînes de montagnes
+  float warp = RANGE_WARP * uBiomeScale * FIELD_RATIO[2];
+  vec3 range = fieldNoise(x + warp * vec2(continent.x, dryness.x), 2);
+  range.yz += warp * (range.y * continent.yz + range.z * dryness.yz);
+  vec3 islands = fieldNoise(x, 3);
+  return Fields(x, vec4(continent.x, dryness.x, range.x, islands.x), vec4(continent.y, dryness.y, range.y, islands.y),
+    vec4(continent.z, dryness.z, range.z, islands.z));
+}
+
+vec4 fieldsNear(Fields fields, vec2 x) {
+  vec2 d = x - fields.x;
+  return fields.value + d.x * fields.dx + d.y * fields.dz;
+}
+
+// (niveau de relief, poids du désert, poids des falaises), d'après les champs de biomes.
 // Niveau de relief : 0 = mer, puis plage, plaine, collines, moyenne et haute montagne jusqu'à 1.
 // Le continent sépare la mer des terres ; les montagnes suivent les crêtes d'un troisième champ, ondulé
 // par les deux premiers, ce qui dessine des chaînes. Un quatrième champ, plus fin, fait émerger des îles
 // au large et décide où les côtes sont des falaises. Tout est continu : aucune frontière entre biomes
-vec3 climate(vec2 x) {
-  float continent = fieldNoise(x, 0);
-  float dryness = fieldNoise(x, 1);
-  float warp = RANGE_WARP * uBiomeScale * FIELD_RATIO[2];
-  float range = fieldNoise(x + warp * vec2(continent, dryness), 2);
-  float islands = fieldNoise(x, 3);
+vec3 climate(vec4 fields) {
+  float continent = fields.x, dryness = fields.y, range = fields.z, islands = fields.w;
   float coast = smoothstep(-0.15, 0.05, continent);
   float inland = smoothstep(0.0, 0.25, continent);
   float mountain = smoothstep(0.62, 1.0, 1.0 - abs(range) + uMountainBias) * inland;
@@ -31,6 +59,10 @@ vec3 climate(vec2 x) {
   float level = 0.3 * coast + 0.7 * mountain + 0.6 * island;
   float cliff = smoothstep(-0.05, 0.3, islands) * (1.0 - smoothstep(0.3, 0.42, level));
   return vec3(level, smoothstep(0.05, 0.35, dryness + uDesertBias), cliff);
+}
+
+vec3 climate(vec2 x) {
+  return climate(fieldsAt(x).value);
 }
 
 // Biome (altitude de base, amplitude, gain) interpolé en continu le long du niveau de relief

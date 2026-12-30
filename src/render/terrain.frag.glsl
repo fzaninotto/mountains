@@ -52,8 +52,8 @@ void main() {
   float t = march(ro, rd, 0.1, tWater > 0.0 ? tWater : TMAX, 0.0, 1.0, 1500);
   // Un fond marin peu profond peut être « touché » juste avant la surface, à la précision d'impact près (des dizaines
   // de mètres au loin) : c'est de l'eau. Un rayon qui épuise ses pas au-dessus de la mer, au-delà de l'horizon, voit
-  // le ciel
-  if (t > 0.0 && terrain(ro.xz + rd.xz * t, lod(t)) < uWater) t = -1.0;
+  // le ciel. Bien au-dessus de l'eau, la question ne se pose pas
+  if (t > 0.0 && rayPoint(ro, rd, t).y < uWater + 100.0 + 0.01 * t && terrain(ro.xz + rd.xz * t, lod(t)) < uWater) t = -1.0;
 
   // En aperçu, ombres moins précises ; le relief (march, calcNormal) reste celui de l'image nette
   int shadowSteps = uPreview > 0.5 ? 12 : SHADOW_STEPS;

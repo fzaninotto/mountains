@@ -8,6 +8,11 @@ uint hashBits(uvec2 x) {
   return 1103515245u * (q.x ^ (q.y >> 3u));
 }
 
+// hashBits() sur quatre cellules (x, y) à la fois
+uvec4 hashBits4(uvec4 x, uvec4 y) {
+  return 1103515245u * ((1103515245u * ((x >> 1u) ^ y)) ^ ((1103515245u * ((y >> 1u) ^ x)) >> 3u));
+}
+
 // Le même, dans [0, 1]
 float hash(uvec2 x) {
   return float(hashBits(x)) * (1.0 / 4294967295.0);
@@ -90,28 +95,20 @@ float gradientNoise3(vec3 x, uvec3 cell) {
   return 1.8 * mix(mix(mix(a, b, u.x), mix(c, d, u.x), u.y), mix(mix(e, g, u.x), mix(h, k, u.x), u.y), u.z);
 }
 
-// Gradient pris parmi les 12 arêtes du cube (Perlin amélioré), produit scalaire avec f
-float edgeGradient(uvec3 i, vec3 f) {
-  int k = int(hash3(i) * 11.999);
-  float u = k < 8 ? f.x : f.y;
-  float v = k < 4 ? f.y : f.z;
-  return ((k & 1) == 0 ? u : -u) + ((k & 2) == 0 ? v : -v);
-}
-
-// Bruit de gradient 3D bon marché, environ dans [-1, 1] : un hachage par sommet comme le value noise, sans en
-// laisser deviner les cellules cubiques
-float edgeGradientNoise3(vec3 x, uvec3 cell) {
-  vec3 fl = floor(x);
-  vec3 f = x - fl;
-  uvec3 i = uvec3(ivec3(fl)) + cell;
-  vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  float a = edgeGradient(i, f);
-  float b = edgeGradient(i + uvec3(1u, 0u, 0u), f - vec3(1.0, 0.0, 0.0));
-  float c = edgeGradient(i + uvec3(0u, 1u, 0u), f - vec3(0.0, 1.0, 0.0));
-  float d = edgeGradient(i + uvec3(1u, 1u, 0u), f - vec3(1.0, 1.0, 0.0));
-  float e = edgeGradient(i + uvec3(0u, 0u, 1u), f - vec3(0.0, 0.0, 1.0));
-  float g = edgeGradient(i + uvec3(1u, 0u, 1u), f - vec3(1.0, 0.0, 1.0));
-  float h = edgeGradient(i + uvec3(0u, 1u, 1u), f - vec3(0.0, 1.0, 1.0));
-  float k = edgeGradient(i + uvec3(1u, 1u, 1u), f - vec3(1.0, 1.0, 1.0));
-  return mix(mix(mix(a, b, u.x), mix(c, d, u.x), u.y), mix(mix(e, g, u.x), mix(h, k, u.x), u.y), u.z);
+// Rides parallèles à une direction : à chaque sommet de la grille, une onde de phase aléatoire, constante le long de la
+// pente et de crêtes espacées selon across (travers de la pente, en radians par cellule). Leur mélange fait fourcher et
+// s'interrompre les rides. Avec dérivées, à direction constante : (valeur dans [-1, 1], d/dx, d/dy)
+vec3 gullyNoised(vec2 x, uvec2 cell, vec2 across) {
+  vec2 fl = floor(x);
+  vec2 f = x - fl;
+  uvec2 i = uvec2(ivec2(fl)) + cell;
+  vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+  vec4 phase = (6.2831853 / 4294967295.0) * vec4(hashBits4(i.x + uvec4(0u, 1u, 0u, 1u), i.y + uvec4(0u, 0u, 1u, 1u)))
+    + dot(across, f) - vec4(0.0, across.x, across.y, across.x + across.y);
+  vec4 v = cos(phase);
+  vec4 dv = -sin(phase);
+  float k1 = v.y - v.x, k2 = v.z - v.x, k4 = v.x - v.y - v.z + v.w;
+  float slope = mix(mix(dv.x, dv.y, u.x), mix(dv.z, dv.w, u.x), u.y);
+  return vec3(v.x + k1 * u.x + k2 * u.y + k4 * u.x * u.y, du * vec2(k1 + k4 * u.y, k2 + k4 * u.x) + slope * across);
 }
