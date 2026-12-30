@@ -38,6 +38,18 @@ float rayGrazesLevel(vec3 ro, vec3 rd, float y) {
 // Sur-relaxation des pas de march() : on avance de OMEGA fois la distance sûre, avec repli si on a trop avancé
 const float OMEGA = 1.6;
 
+// Pas au-dessus d'un erg, relatif à l'écart vertical : là où les pentes sont bornées par DUNE_MAX_SLOPE, bien plus
+// douces que les parois, un rayon de direction dir (vers le haut : dir.y > 0) ne peut toucher le sable avant
+// 1 / (DUNE_MAX_SLOPE * |dir.xz| - dir.y) fois cet écart. Les rares pentes plus fortes sont rattrapées par le repli de
+// march(). DUNE_STRIDE_MAX borne le pas des rayons qui montent aussi vite que le sable
+const float DUNE_MAX_SLOPE = 0.65;
+const float DUNE_STRIDE_MAX = 2.2;
+float duneStride(vec3 dir) {
+  return 1.0 / max(DUNE_MAX_SLOPE * length(dir.xz) - dir.y, 1.0 / DUNE_STRIDE_MAX);
+}
+// Valeur de uStep pour laquelle ces pas sont donnés
+const float STEP_REF = 0.4;
+
 // Distance le long du rayon jusqu'au terrain, ou -1 s'il n'est pas touché avant tmax. Le rayon suit la courbure :
 // elle ne fait que l'éloigner du relief, les pas calculés sans elle restent sûrs.
 // tOffset : distance déjà parcourue depuis la caméra (rayons réfléchis), qui fixe le niveau de détail.
@@ -56,6 +68,7 @@ float march(vec3 ro, vec3 rd, float tmin, float tmax, float tOffset, float lodSc
   // Rayon sûr et précision au pas précédent, facteur de sur-relaxation, et si le dernier pas l'a utilisé
   float rPrev = 0.0;
   float epsPrev = 0.0;
+  float dyPrev = 0.0;
   float omega = OMEGA;
   bool relaxed = false;
   for (int i = 0; i < 1500; i++) {
@@ -72,8 +85,9 @@ float march(vec3 ro, vec3 rd, float tmin, float tmax, float tOffset, float lodSc
     // sinon les silhouettes et les rivages changeraient à chaque ajustement de la résolution de l'aperçu
     float tl = (t + tOffset) * lodScale;
     float eps = tl * lodPixelAngle * 0.5;
-    float dy = surfaceDistance(p, tl);
-    float r = dy * uStep;
+    float duneCover;
+    float dy = surfaceDistance(p, tl, duneCover);
+    float r = dy * uStep * mix(1.0, duneStride(vec3(rd.x, rd.y + curve * t, rd.z)) / STEP_REF, duneCover);
     // Les intervalles sûrs autour de tPrev et de t ne se recouvrent plus (ou dy < 0) : le pas sur-relaxé
     // a pu traverser le relief, on refait un pas normal depuis tPrev
     if (relaxed && r + rPrev < t - tPrev) {
@@ -83,6 +97,17 @@ float march(vec3 ro, vec3 rd, float tmin, float tmax, float tOffset, float lodSc
       continue;
     }
     if (dy < eps) {
+      // Dans un erg, le sable est lisse : deux interpolations linéaires (fausse position) suffisent, et une dernière sans
+      // évaluation. Rendre far laisserait l'impact sous les pentes raides, qui se feraient alors de l'ombre en mouchetis
+      if (duneCover > 0.99) {
+        float near = tPrev, far = t, above = dyPrev - epsPrev, below = dy - eps;
+        for (int j = 0; j < 2; j++) {
+          float mid = mix(near, far, clamp(above / max(above - below, 1e-6), 0.05, 0.95));
+          float d = surfaceDistance(rayPoint(ro, rd, mid), tl) - eps;
+          if (d < 0.0) { far = mid; below = d; } else { near = mid; above = d; }
+        }
+        return mix(near, far, clamp(above / max(above - below, 1e-6), 0.0, 1.0));
+      }
       // Affine l'impact par dichotomie entre le pas précédent et celui-ci
       float lo = tPrev, hi = t;
       for (int j = 0; j < 6; j++) {
@@ -96,6 +121,7 @@ float march(vec3 ro, vec3 rd, float tmin, float tmax, float tOffset, float lodSc
     tPrev = t;
     rPrev = r;
     epsPrev = eps;
+    dyPrev = dy;
     t += stepLen;
   }
   // Budget de pas épuisé (rayon rasant) : on considère le terrain touché, la brume masque l'imprécision
@@ -116,10 +142,11 @@ float softShadow(vec3 ro, vec3 rd, float tOffset, int maxSteps) {
     if (i >= maxSteps) break;
     vec3 p = rayPoint(ro, rd, t);
     if (p.y > uMaxH || t > 30000.0) break;
-    float h = surfaceDistance(p, tOffset + SHADOW_LOD * t);
+    float duneCover;
+    float h = surfaceDistance(p, tOffset + SHADOW_LOD * t, duneCover);
     res = min(res, 22.0 * h / t);
     if (res < 0.001) break;
-    t += clamp(h * 0.8, 0.3 + t * 0.03, 400.0 + t * 0.1);
+    t += clamp(h * mix(0.8, duneStride(rd), duneCover), 0.3 + t * 0.03, 400.0 + t * 0.1);
   }
   return smoothstep(0.0, 1.0, clamp(res, 0.0, 1.0));
 }

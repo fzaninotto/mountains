@@ -14,11 +14,19 @@ float snowSmoothing(float h, float slope) {
 // Altitude du sol (m) en x, avec `octaves` octaves (fractionnaire : la dernière est fondue).
 // Renvoie aussi la pente (m/m), la pente des grandes formes seules (wallSlope), qui varie lentement, et devant une
 // falaise, sa distance horizontale (approchée), l'altitude de son sommet et la pente de sa face (cliffFront).
+// Si le sol sans dunes est plus bas que aboveDunes, elles ne sont pas évaluées : l'altitude renvoyée est leur borne
+// haute (surfaceDistance).
 // fBm à dérivées : la pente accumulée atténue les octaves suivantes, ce qui imite l'érosion.
-float terrainHeight(vec2 x, float octaves, out vec2 slope, out float wallSlope, out vec3 cliffFront) {
+float terrainHeight(vec2 x, float octaves, float aboveDunes, out vec2 slope, out float wallSlope, out vec3 cliffFront,
+  out float duneCover) {
   vec3 c = climate(x);
   float level = c.x;
   float sand = duneWeight(level, c.y);
+  duneCover = 0.0;
+  // Le sable enfouit le relief plus fin que les dunes : ses octaves s'effacent, et leur calcul est épargné
+  float minWavelength = uScale * exp2(-octaves);
+  float erg = sand * ergWeight(c.y);
+  octaves = mix(octaves, min(octaves, SAND_OCTAVES), erg);
   vec3 biome = biomeAt(level);
   float base = biome.x, height = biome.y * (1.0 - 0.5 * sand), gain = biome.z;
 
@@ -125,21 +133,27 @@ float terrainHeight(vec2 x, float octaves, out vec2 slope, out float wallSlope, 
   h += cliff.x;
   slope += cliff.yz;
   wallSlope = max(wallSlope, length(cliff.yz));
-  if (sand <= 0.0) return h;
+  if (erg <= 0.0) return h;
   // Les dunes fondent contre le relief (pente des grandes formes, falaises comprises) ; elles peuvent surmonter une
   // falaise, dont le sommet est relevé d'autant pour la distance
   float contact = 1.0 - smoothstep(DUNE_CONTACT_SLOPE[0], DUNE_CONTACT_SLOPE[1], wallSlope);
-  vec3 dune = sand * dunes(x, uScale * exp2(-octaves), contact);
-  slope += dune.yz;
-  cliffFront.y += sand * DUNE_MAX_HEIGHT;
-  return h + dune.x;
+  duneCover = erg * contact;
+  // Leur pente n'est pas ajoutée à slope : elle ne sert que sur les parois, où il n'y a pas de dunes
+  cliffFront.y += DUNE_MAX_HEIGHT;
+  if (h < aboveDunes) return h + DUNE_MAX_HEIGHT;
+  return h + duneSand(x, minWavelength, erg, contact);
+}
+
+float terrain(vec2 x, float octaves, out float wallSlope) {
+  vec2 slope;
+  vec3 cliffFront;
+  float duneCover;
+  return terrainHeight(x, octaves, -1e9, slope, wallSlope, cliffFront, duneCover);
 }
 
 float terrain(vec2 x, float octaves) {
-  vec2 slope;
   float wallSlope;
-  vec3 cliffFront;
-  return terrainHeight(x, octaves, slope, wallSlope, cliffFront);
+  return terrain(x, octaves, wallSlope);
 }
 
 // Niveau de détail : nombre d'octaves dont la longueur d'onde dépasse deux pixels à la distance t
@@ -150,12 +164,15 @@ float lod(float t) {
 
 // Distance (approchée, minorée) entre p et la surface, vue depuis la distance t.
 // Hors des parois, c'est l'écart vertical au champ de hauteur. Sur les parois, cet écart est ramené à une vraie
-// distance et la paroi est creusée par le bruit 3D de la roche
-float surfaceDistance(vec3 p, float t) {
+// distance et la paroi est creusée par le bruit 3D de la roche. duneCover vaut 1 dans un erg, 0 ailleurs
+float surfaceDistance(vec3 p, float t, out float duneCover) {
   vec2 slope;
   float wallSlope;
   vec3 cliffFront;
-  float dy = p.y - terrainHeight(p.xz, lod(t), slope, wallSlope, cliffFront);
+  // Loin au-dessus des dunes, la distance à leur borne haute suffit. La marge croît avec la distance, pour rester
+  // hors de la pénombre de softShadow()
+  float aboveDunes = p.y - DUNE_MAX_HEIGHT - max(0.5 * DUNE_MAX_HEIGHT, 0.05 * t);
+  float dy = p.y - terrainHeight(p.xz, lod(t), aboveDunes, slope, wallSlope, cliffFront, duneCover);
   // Devant une falaise, le champ de hauteur ignore la paroi qui se dresse un peu plus loin : la distance est bornée
   // par l'écart à son pied et au-dessus de son sommet, sans descendre sous l'écart vertical rapporté à sa pente.
   // Ni sous un pixel : seul le vrai relief déclenche l'impact
@@ -167,4 +184,9 @@ float surfaceDistance(vec3 p, float t) {
   if (e >= ROCK_CARVE_MAX) return e;
   // Empreinte doublée : les parois sont souvent vues de biais, où un pixel couvre bien plus de roche
   return (e + wall * rockCarve(p, 2.0 * t * lodPixelAngle * uDetail)) / (1.0 + ROCK_CARVE_LIPSCHITZ * wall);
+}
+
+float surfaceDistance(vec3 p, float t) {
+  float duneCover;
+  return surfaceDistance(p, t, duneCover);
 }

@@ -1,6 +1,6 @@
 import { params } from '../params';
 import {
-  DUNE_LAYERS, DUNE_WARP_WAVELENGTH, FIELD_OCTAVES, FIELDS, MAX_OCTAVES, ROCK_WAVELENGTHS,
+  DUNE_LAYERS, DUNE_SWELL_WAVELENGTH, DUNE_WARP_WAVELENGTH, FIELD_OCTAVES, FIELDS, MAX_OCTAVES, ROCK_WAVELENGTHS,
 } from './constants';
 
 // Précision à grande distance. Le shader travaille en float32, en coordonnées relatives à la caméra. Pour chaque
@@ -105,8 +105,8 @@ export function rockOrigins(x: number, z: number): RockOrigin {
 }
 
 /**
- * Facteurs d'échelle entiers des dunes : torsion des crêtes (et abondance du sable), puis une paire par couche
- * (crêtes ; bruits de sinuosité et de hauteur des tronçons). Les fréquences des dunes sont des multiples entiers de
+ * Facteurs d'échelle entiers des dunes : vent (et abondance du sable), ondulation des arêtes, puis la grille de
+ * chaque couche. Les fréquences des dunes sont des multiples entiers de
  * celle des biomes : le shader réutilise ainsi l'origine en double précision du premier champ de biomes, au lieu d'en
  * recevoir une par bruit.
  */
@@ -114,6 +114,7 @@ export function duneScales(): Uint32Array {
   const factor = (wavelength: number) => Math.max(1, Math.round(params.biomeScale / wavelength));
   return new Uint32Array([
     factor(DUNE_WARP_WAVELENGTH),
-    ...DUNE_LAYERS.flatMap((layer) => [factor(layer.wavelength), factor(layer.wavelength * layer.segment)]),
+    factor(DUNE_SWELL_WAVELENGTH),
+    ...DUNE_LAYERS.map((layer) => factor(layer.spacing)),
   ]);
 }

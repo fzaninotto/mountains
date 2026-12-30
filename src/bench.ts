@@ -6,12 +6,15 @@ import type { Renderer, Target } from './render/renderer';
 // enregistrée (#bench&save) pour détecter toute dégradation visuelle. Les résultats sont affichés dans la page et
 // exposés dans window.__bench.
 
-const WIDTH = 800;
-const HEIGHT = 500;
+// Petite image, pour un banc court ; le détail du relief reste celui d'une image de LOD_HEIGHT lignes, sans quoi le coût
+// par pixel serait sous-estimé
+const WIDTH = 400;
+const HEIGHT = 240;
+const LOD_HEIGHT = 480;
 const RUNS = 5;
-const BASELINE_KEY = 'mountains-bench-baseline';
+const BASELINE_KEY = `mountains-bench-baseline-${WIDTH}x${HEIGHT}`;
 
-/** Vues représentatives : côte avec reflets, massif, paroi proche, désert, survol, face rocheuse. */
+/** Vues représentatives : côte avec reflets, massif, paroi proche, désert, survol, face rocheuse, dunes au ras et d'en haut. */
 const VIEWS = [
   { name: 'côte', x: -277644, z: 133728, alt: 300, yaw: 3.6, pitch: -0.08 },
   { name: 'massif', x: -183547, z: -38985, alt: 1800, yaw: 0, pitch: 0.02 },
@@ -19,6 +22,8 @@ const VIEWS = [
   { name: 'désert', x: 102860, z: 16054, alt: 60, yaw: 0.6, pitch: -0.08 },
   { name: 'survol', x: 0, z: 0, alt: 9000, yaw: 0.6, pitch: -0.3 },
   { name: 'face', x: -289749, z: 138132, alt: 416, yaw: 1.778, pitch: 0.234 },
+  { name: 'dunes', x: 454072, z: 396061, alt: 12, yaw: 3.6, pitch: -0.05 },
+  { name: 'erg', x: 454072, z: 396061, alt: 400, yaw: 3.6, pitch: -0.2 },
 ];
 
 export interface BenchResult {
@@ -38,12 +43,12 @@ function median(values: number[]): number {
 
 /** Temps médian de rendu d'une image (ms), après une première image non mesurée (compilation, mise en cache). */
 function measure(renderer: Renderer, target: Target, view: View, preview: boolean): number {
-  renderer.renderRows(target, view, 0, HEIGHT, WIDTH, HEIGHT, preview);
+  renderer.renderRows(target, view, 0, HEIGHT, WIDTH, HEIGHT, preview, LOD_HEIGHT);
   renderer.finish(target);
   const times: number[] = [];
   for (let i = 0; i < RUNS; i++) {
     const start = performance.now();
-    renderer.renderRows(target, view, 0, HEIGHT, WIDTH, HEIGHT, preview);
+    renderer.renderRows(target, view, 0, HEIGHT, WIDTH, HEIGHT, preview, LOD_HEIGHT);
     renderer.finish(target);
     times.push(performance.now() - start);
   }

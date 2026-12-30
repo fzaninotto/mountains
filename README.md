@@ -56,8 +56,11 @@ Chaque push sur `main` est testé, construit et publié sur la branche `gh-pages
     interpolent les paramètres du relief, sans frontière nette. La haute montagne repose sur un socle de 1500 m.
 11. **Falaises côtières** construites comme une marche sur les grandes formes, avec une distance au pied de la
     falaise pour le raymarching.
-12. **Dunes procédurales** : profil asymétrique (versant au vent doux, face d'avalanche raide), phase déformée par
-    domain warping, croissants et barkhanes, raccords par smooth min/max (`softMin`, `softMaxDune`).
+12. **Dunes procédurales** (`duneSand`) : des crêtes successives dans le sens du vent, chacune faite de croissants soudés
+    par leurs cornes, avec un dos en pente douce, une arête vive et une face d'avalanche à l'angle de repos du sable.
+    Chaque arête reste dans sa rangée : deux crêtes peuvent se rejoindre, jamais se croiser. Les dunes ordinaires
+    montent sur le dos des grandes. Là où le sable manque, l'erg s'enfonce sous le sol dur, dont ne dépassent que des
+    dunes isolées.
 13. **Champ de hauteur + creusement 3D** : sur les parois verticales, un champ de hauteur ne ferait que s'étirer ;
     on soustrait un bruit 3D, et le terrain devient une fonction de distance hybride (`surfaceDistance`).
 14. **Bornes de Lipschitz** : la distance est divisée par la pente maximale du bruit, pour que les rayons ne

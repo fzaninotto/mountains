@@ -98,49 +98,80 @@ export const ROCK_WAVELENGTHS = [120, 48, 18, 7, 2.6, 1];
 // ---------- Dunes ----------
 
 /**
- * Couches de dunes, de la plus grande à la plus petite (le shader s'arrête à la première trop fine) : écart moyen
- * entre crêtes (m), hauteur maximale (m), longueur d'onde des bruits qui rendent les crêtes sinueuses et les découpent
- * en tronçons (en écarts entre crêtes), et seuil de ces tronçons selon l'abondance du sable, de rare à abondant (de
- * -0,5, crêtes absentes, à 0,5, crêtes presque continues). Grandes dunes isolées, dunes, petites dunes.
+ * Couches de dunes : les dunes ordinaires, et quelques grandes qui les portent. Distance (m) entre deux crêtes, qui est
+ * aussi la largeur d'une dune le long d'une crête, hauteur (m), et part des dunes présentes. Le shader suppose deux
+ * couches.
  */
 export const DUNE_LAYERS = [
-  { wavelength: 1100, height: 45, segment: 1.2, sand: [-0.6, -0.2] },
-  { wavelength: 180, height: 14, segment: 1.5, sand: [-0.3, 0.1] },
-  { wavelength: 45, height: 2, segment: 2.5, sand: [-0.5, -0.1] },
+  { spacing: 135, height: 38, share: 0.85 },
+  { spacing: 620, height: 75, share: 0.45 },
 ] as const;
-/** Pentes du versant au vent (10°) et de la face d'avalanche sous le vent (33°, angle de repos du sable). */
-export const DUNE_WINDWARD_SLOPE = Math.tan((10 * Math.PI) / 180);
-export const DUNE_LEE_SLOPE = Math.tan((33 * Math.PI) / 180);
 /**
- * Torsion des crêtes, commune aux couches : longueur d'onde et amplitude (m) d'un déplacement le long du vent. Elle
- * fait tourner les crêtes (jusqu'à une trentaine de degrés) et varier leur écart d'une zone à l'autre. La valeur du
- * même bruit donne l'abondance du sable.
+ * Les longueurs suivantes sont relatives à la distance entre deux crêtes. Position d'une arête dans sa rangée : avancée
+ * maximale sous le vent, à un nœud, moins le décalage de la rangée, celui du nœud, et la baie qui creuse la crête entre
+ * deux nœuds (bombée si elle est négative). L'arête reste ainsi entre 0 et 1.
  */
+export const DUNE_ADVANCE = 0.92;
+export const DUNE_STAGGER = 0.12;
+export const DUNE_MEANDER = 0.38;
+export const DUNE_BAY = [-0.08, 0.4];
+/** Part des nœuds où deux dunes voisines ne sont pas soudées. */
+export const DUNE_GAP = 0.55;
+/** Distance à une arête sur laquelle s'efface le relief porté, par couche (moins de DUNE_FOOT et de 0,7 : voir duneRidges). */
+export const DUNE_CLEARING = [0.35, 0.65];
+/** Distance du pied du dos des dunes au bord amont de leur rangée. */
+export const DUNE_FOOT = 0.75;
+/** Déformation des rangées : amplitudes (m) d'un déplacement le long du vent et en travers. */
+export const DUNE_WAVE = [120, 140];
+/** Pente de la face d'avalanche (30° : les raccords et l'ondulation des arêtes l'amènent par endroits à 33° et plus). */
+export const DUNE_LEE_SLOPE = Math.tan((30 * Math.PI) / 180);
+/** Largeur maximale (m) du raccord adouci entre deux dunes. */
+export const DUNE_MERGE = 2.5;
+/** Épaisseur (m) du sable entre les dunes, qui couvre le sol dur tant que le sable ne manque pas. */
+export const DUNE_BASE = 4;
+/** Arêtes secondaires entre les dunes : hauteur (m), et étroitesse. */
+export const DUNE_SWELL = 6;
+export const DUNE_HOLLOW = 1.2;
+/** Ondulation des arêtes (m) et longueur d'onde (m) du bruit qui la donne, commun avec celle du sable sous les dunes. */
+export const DUNE_WOBBLE = 6;
+export const DUNE_SWELL_WAVELENGTH = 90;
+/** Rotation du vent : longueur d'onde et amplitude (m) d'un déplacement le long du vent (jusqu'à une trentaine de degrés). */
 export const DUNE_WARP_WAVELENGTH = 5000;
 export const DUNE_WARP = 900;
-/** Sinuosité des crêtes : amplitude (en périodes) du bruit qui les déplace le long du vent. */
-export const DUNE_SINUOSITY = 0.4;
-/** Largeur du seuil des tronçons (unités du bruit) : plus large, les crêtes s'abaissent plus progressivement. */
-export const DUNE_SEGMENT_EDGE = 0.5;
+/** Valeurs du même bruit (-1 à 1) entre lesquelles on passe du sol nu à l'erg complet. */
+export const DUNE_ABUNDANCE = [-0.75, -0.2];
+/** Enfoncement (m) des dunes sous le sol dur quand le sable manque. */
+export const DUNE_BURIAL = 30;
+/** Épaisseur moyenne (m) d'un erg, qui remplace ses dunes au loin et contre le relief. */
+export const DUNE_MEAN = 11;
 /**
- * Une crête plus basse que DUNE_SHARP fois la hauteur de sa couche voit ses pentes réduites, jusqu'à DUNE_FLAT fois
- * à hauteur nulle : les petites crêtes n'ont pas de face d'avalanche, et leurs extrémités ne laissent pas de fil net.
+ * Borne haute (m) de l'épaisseur de sable : une ordinaire au plus haut, à mi-dos d'une grande. Leurs hauteurs ne
+ * s'ajoutent pas, puisque les ordinaires s'effacent près des grandes arêtes. À recalculer (maximum de duneSand sur le
+ * recul, la hauteur et la distance à l'arête) quand on change les hauteurs, DUNE_FOOT ou DUNE_CLEARING.
  */
-export const DUNE_SHARP = 0.5;
-export const DUNE_FLAT = 0.3;
-/** Hauteur minimale d'une crête, rapportée à la hauteur maximale de sa couche (tirée au hasard pour chaque crête). */
-export const DUNE_LOWEST = 0.55;
-/** Décalage aléatoire de chaque crête le long du vent (périodes) : l'écart entre crêtes devient irrégulier. */
-export const DUNE_JITTER = 0.3;
+export const DUNE_MAX_HEIGHT = 81;
+/** Octaves du relief conservées sous le sable (la plus fine : 190 m avec l'échelle par défaut). */
+export const SAND_OCTAVES = 6;
+/** Aridité (0 à 1) entre laquelle les dunes apparaissent : en dessous, la plaine semi-aride garde son herbe et son relief. */
+export const ERG_ARIDITY = [0.6, 0.95];
 /**
- * Recul sous le vent (périodes) des parties basses d'une crête, de sable rare à abondant : un tronçon isolé devient
- * une barkhane aux longues cornes, une crête presque continue garde de légers croissants.
+ * Rides du sable des ergs, dans l'ombrage seulement. Octave du relief dont chaque cellule (1,5 m) porte un train de rides,
+ * nombre de rides par cellule (longueur d'onde : 42 cm, et quatre fois moins pour les rides fines), hauteur relative à la
+ * longueur d'onde, et écart maximal de leur direction à celle du vent (tangente).
  */
-export const DUNE_HORNS = [0.6, 0.3];
-/** Largeur du raccord adouci entre deux crêtes voisines, rapportée à la hauteur maximale de leur couche. */
-export const DUNE_MERGE = 0.15;
-/** Pentes du relief entre lesquelles les dunes fondent en une nappe de sable, qui le borde en rampe. */
-export const DUNE_CONTACT_SLOPE = [0.08, 0.25];
+export const ERG_RIPPLE_OCTAVE = 12;
+export const ERG_RIPPLES_PER_CELL = 3.5;
+export const ERG_RIPPLE_HEIGHT = 0.1;
+export const ERG_RIPPLE_TURN = 0.35;
+/** Plaques de grandes rides (1,7 m) : octave et hauteur, comme ci-dessus. */
+export const ERG_COARSE_RIPPLE_OCTAVE = 10;
+export const ERG_COARSE_RIPPLE_HEIGHT = 0.06;
+/** Octave du relief dont chaque cellule (6 m) porte une coulée de sable, sur les faces d'avalanche. */
+export const ERG_STREAK_OCTAVE = 10;
+/** Composante verticale de la normale entre laquelle on passe d'une face d'avalanche (28°) au dos d'une dune (18°). */
+export const ERG_LEE_NORMAL = [0.88, 0.95];
+/** Pentes du relief entre lesquelles les dunes fondent en une nappe de sable. Plus serrées, une grande dune y ferait un mur. */
+export const DUNE_CONTACT_SLOPE = [0, 0.45];
 
 // ---------- Terre ----------
 
@@ -157,15 +188,17 @@ const GLSL_INTS: Record<string, number> = {
   CLIFF_COVE_OCTAVE,
   CLIFF_JITTER_OCTAVE_FINE: CLIFF_JITTER_OCTAVES[1],
   CLIFF_JITTER_OCTAVE: CLIFF_JITTER_OCTAVES[0],
+  ERG_RIPPLE_OCTAVE,
+  ERG_COARSE_RIPPLE_OCTAVE,
+  ERG_STREAK_OCTAVE,
   MAX_OCTAVES,
   ALPINE_OCTAVES,
   BIOME_COUNT: BIOME_STOPS.length,
   FIELD_COUNT: FIELDS.length,
   FIELD_OCTAVES,
   ROCK_OCTAVES: ROCK_WAVELENGTHS.length,
-  DUNE_LAYER_COUNT: DUNE_LAYERS.length,
-  // Facteurs d'échelle des dunes : torsion, puis deux par couche (voir duneScales)
-  DUNE_SCALE_COUNT: 1 + 2 * DUNE_LAYERS.length,
+  // Facteurs d'échelle des dunes : vent, ondulation, puis un par couche (voir duneScales)
+  DUNE_SCALE_COUNT: 2 + DUNE_LAYERS.length,
 };
 
 const GLSL_FLOATS: Record<string, number | readonly number[]> = {
@@ -194,20 +227,33 @@ const GLSL_FLOATS: Record<string, number | readonly number[]> = {
   SNOW_FLATTENING,
   ROCK_WAVELENGTHS,
   DUNE_HEIGHTS: DUNE_LAYERS.map((layer) => layer.height),
-  DUNE_SAND: DUNE_LAYERS.flatMap((layer) => layer.sand),
-  // Chacun des deux raccords adoucis d'une couche (au sol, puis entre ses deux crêtes) peut la relever de DUNE_MERGE / 4
-  DUNE_MAX_HEIGHT: DUNE_LAYERS.reduce((sum, layer) => sum + layer.height, 0) * (1 + DUNE_MERGE / 2),
-  DUNE_WINDWARD_SLOPE,
+  DUNE_SHARE: DUNE_LAYERS.map((layer) => layer.share),
+  DUNE_MAX_HEIGHT,
+  DUNE_STAGGER,
+  DUNE_MEANDER,
+  DUNE_ADVANCE,
+  DUNE_BAY,
+  DUNE_FOOT,
+  DUNE_CLEARING,
+  DUNE_WAVE,
   DUNE_LEE_SLOPE,
-  DUNE_WARP,
-  DUNE_SINUOSITY,
-  DUNE_SEGMENT_EDGE,
-  DUNE_SHARP,
-  DUNE_FLAT,
-  DUNE_JITTER,
-  DUNE_LOWEST,
-  DUNE_HORNS,
   DUNE_MERGE,
+  DUNE_WOBBLE,
+  DUNE_BASE,
+  DUNE_SWELL,
+  DUNE_GAP,
+  DUNE_HOLLOW,
+  DUNE_WARP,
+  DUNE_ABUNDANCE,
+  DUNE_BURIAL,
+  DUNE_MEAN,
+  SAND_OCTAVES,
+  ERG_ARIDITY,
+  ERG_RIPPLES_PER_CELL,
+  ERG_RIPPLE_HEIGHT,
+  ERG_COARSE_RIPPLE_HEIGHT,
+  ERG_RIPPLE_TURN,
+  ERG_LEE_NORMAL,
   DUNE_CONTACT_SLOPE,
   EARTH_RADIUS,
 };
