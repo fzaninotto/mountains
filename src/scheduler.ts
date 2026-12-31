@@ -15,8 +15,10 @@ import { SMOOTHING_PASSES, subpixelJitter, type Renderer, type Target } from './
 const REFINE_DELAY = 150;
 const MIN_MOVING_SCALE = 0.05;
 const MOVING_SCALE_STEP = 0.01;
-/** Nombre d'intervalles dont la médiane pilote la résolution de l'aperçu. */
-const INTERVAL_WINDOW = 5;
+/** Nombre d'aperçus dont la durée médiane pilote la résolution : une image ponctuellement lente ne compte pas. */
+const SAMPLE_WINDOW = 5;
+/** Le coût d'un aperçu croît comme cette puissance de l'échelle : moins vite que son nombre de pixels (mesuré : 0,7 à 1,6). */
+const PREVIEW_COST_EXPONENT = 1.5;
 /** Échelle à partir de laquelle l'affinage passe directement à la pleine résolution. */
 const FULL_LEVEL = 0.6;
 /** Au-delà de cet écart entre deux aperçus (ms), le mouvement s'était interrompu. */
@@ -68,8 +70,8 @@ export class FrameScheduler {
   private previewSubmitted = false;
   /** Instants des aperçus affichés pendant la dernière seconde : la cadence réellement perçue. */
   private readonly previewTimes: number[] = [];
-  /** Derniers intervalles entre aperçus consécutifs (s). */
-  private readonly previewIntervals: number[] = [];
+  /** Derniers aperçus à l'échelle actuelle : intervalle avec le suivant et durée du GPU (s). */
+  private readonly previewSamples: { interval: number; gpuTime: number }[] = [];
 
   constructor(
     private readonly renderer: Renderer,
@@ -132,7 +134,7 @@ export class FrameScheduler {
     // Un aperçu plus long que MOTION_GAP ne compte pas comme intervalle de mouvement : sa durée seule doit alors
     // baisser la résolution, sinon elle resterait bloquée
     if (this.previewSubmitted && this.renderer.lastGpuTime > MOTION_GAP) {
-      this.adaptMovingScale(this.renderer.lastGpuTime / 1000);
+      this.adaptMovingScale(this.renderer.lastGpuTime / 1000, this.renderer.lastGpuTime / 1000);
     }
     this.jobSubmitted = false;
     this.previewSubmitted = false;
@@ -166,6 +168,7 @@ export class FrameScheduler {
 
   private drawPreview(now: number) {
     const { canvas, renderer } = this;
+    this.recordPreview(now);
     // Cible allouée une fois à la résolution maximale : l'aperçu n'en utilise qu'un coin, sans réallocation
     // à chaque ajustement de l'échelle
     this.preview = renderer.ensureTarget(
@@ -184,7 +187,6 @@ export class FrameScheduler {
     this.show({ target: this.preview, width, height, scale: this.movingScale });
     this.dirty = false;
     this.previewSubmitted = true;
-    this.recordPreview(now);
   }
 
   private refine(now: number) {
@@ -265,25 +267,42 @@ export class FrameScheduler {
     // L'intervalle n'est mesuré que pendant un mouvement continu : c'est alors la cadence réelle des aperçus,
     // puisqu'un aperçu n'est lancé qu'une fois le précédent terminé par le GPU
     if (now - this.lastPreviewAt < MOTION_GAP) {
-      // Médiane des derniers intervalles : une image ponctuellement lente ne doit pas effondrer la résolution
-      this.previewIntervals.push((now - this.lastPreviewAt) / 1000);
-      if (this.previewIntervals.length > INTERVAL_WINDOW) this.previewIntervals.shift();
-      const sorted = [...this.previewIntervals].sort((a, b) => a - b);
-      this.adaptMovingScale(sorted[sorted.length >> 1]);
+      this.addSample((now - this.lastPreviewAt) / 1000, this.renderer.lastGpuTime / 1000);
     }
     this.lastPreviewAt = now;
     this.previewTimes.push(now);
     while (now - this.previewTimes[0] > 1000) this.previewTimes.shift();
   }
 
-  // Le coût d'un aperçu est proportionnel à son nombre de pixels, donc au carré de l'échelle : on corrige
-  // l'échelle par la racine du rapport entre durée visée et durée mesurée, avec une zone morte contre les oscillations
-  private adaptMovingScale(interval: number) {
+  private addSample(interval: number, gpuTime: number) {
+    const samples = this.previewSamples;
+    samples.push({ interval, gpuTime });
+    if (samples.length > SAMPLE_WINDOW) samples.shift();
+    // Une échelle bien trop grande n'attend pas que la fenêtre soit pleine
+    if (samples.length < SAMPLE_WINDOW && interval * params.targetFps < 2) return;
+    const median = (values: number[]) => values.sort((a, b) => a - b)[values.length >> 1];
+    this.adaptMovingScale(median(samples.map((s) => s.interval)), median(samples.map((s) => s.gpuTime)));
+  }
+
+  // Trop lent, d'après la cadence perçue : on réduit l'échelle. Assez rapide pour l'échelle suivante, d'après la durée du
+  // GPU : on l'augmente. La cadence seule ne le dirait pas, elle est arrondie à la fréquence de l'écran
+  private adaptMovingScale(interval: number, gpuTime: number) {
     const target = 1 / params.targetFps;
-    if (interval < target * 1.15 && interval > target * 0.8) return;
-    const factor = Math.min(1.1, Math.max(0.7, Math.sqrt(target / interval)));
-    const next = Math.round((this.movingScale * factor) / MOVING_SCALE_STEP) * MOVING_SCALE_STEP;
-    this.movingScale = Math.min(params.movingScale, Math.max(MIN_MOVING_SCALE, next));
+    const scale = this.movingScale;
+    let next = scale;
+    if (interval > target * 1.15) {
+      const factor = Math.max(0.7, (target / interval) ** (1 / PREVIEW_COST_EXPONENT));
+      next = Math.min(scale - MOVING_SCALE_STEP, scale * factor);
+    } else {
+      const larger = Math.max(scale + MOVING_SCALE_STEP, scale * 1.1);
+      if (gpuTime * (larger / scale) ** PREVIEW_COST_EXPONENT < target * 0.9) next = larger;
+    }
+    next = Math.round(next / MOVING_SCALE_STEP) * MOVING_SCALE_STEP;
+    next = Math.min(params.movingScale, Math.max(MIN_MOVING_SCALE, next));
+    if (next === scale) return;
+    this.movingScale = next;
+    // Les mesures passées valent pour l'ancienne échelle
+    this.previewSamples.length = 0;
   }
 
   private previewFps(): number {

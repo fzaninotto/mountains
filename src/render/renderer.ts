@@ -436,11 +436,17 @@ export class Renderer {
     this.fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     this.submittedAt = performance.now();
     gl.flush();
+    // Interrogée une fois par frame, la durée serait arrondie à la frame : on guette la fin entre-temps
+    const { fence } = this;
+    const poll = () => {
+      if (this.fence === fence && !this.gpuIdle()) setTimeout(poll, 2);
+    };
+    setTimeout(poll, 2);
   }
 
   /**
    * true si le GPU a terminé le travail marqué par markSubmitted() ; ne bloque jamais.
-   * lastGpuTime donne alors sa durée approximative (ms, à une frame près).
+   * lastGpuTime donne alors sa durée approximative (ms).
    */
   gpuIdle(): boolean {
     if (!this.fence) return true;

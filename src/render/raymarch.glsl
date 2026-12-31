@@ -166,8 +166,10 @@ float march(vec3 ro, vec3 rd, float tmin, float tmax, float tOffset, float lodSc
       }
       return mix(near, far, clamp(above / max(above - below, 1e-6), 0.0, 1.0));
     }
+    // Un rayon de la caméra avance d'au moins un demi-pixel calculé : au ras du relief, un aperçu grossier ferait sinon des
+    // centaines de pas plus fins que ses pixels.
     // Un reflet rasant avance d'au moins une part de sa distance : au ras de l'eau, il épuiserait ses pas avant la rive
-    float least = tOffset > 0.0 ? max(eps, REFLECTION_STRIDE * t) : eps;
+    float least = tOffset > 0.0 ? max(eps, REFLECTION_STRIDE * t) : max(eps, 0.5 * tl * pixelAngle);
     float pace = tOffset > 0.0 ? omega : mix(1.0, omega, cover.z);
     float stepLen = max(r * pace, least);
     relaxed = r * pace > least && pace > 1.0;
