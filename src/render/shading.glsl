@@ -31,11 +31,12 @@ struct Surface {
 // évaluations du cas général
 void sandSurface(vec2 x, float t, Fields fields, float octaves, out vec3 normal, out float h) {
   float e = max(t * pixelAngle, 0.001);
-  float a = terrain(x + vec2(e, 0.0), fields, octaves);
-  float b = terrain(x + vec2(-0.5, 0.8660254) * e, fields, octaves);
-  float c = terrain(x + vec2(-0.5, -0.8660254) * e, fields, octaves);
-  h = (a + b + c) / 3.0;
-  normal = normalize(vec3((b + c - 2.0 * a) / 3.0, e, (c - b) / 1.7320508));
+  // Un seul appel, en boucle : chaque copie de terrain() allongerait la compilation du shader
+  const vec2 AROUND[3] = vec2[3](vec2(1.0, 0.0), vec2(-0.5, 0.8660254), vec2(-0.5, -0.8660254));
+  vec3 around;
+  for (int i = 0; i < 3 + uZero; i++) around[i] = terrain(x + AROUND[i] * e, fields, octaves);
+  h = (around.x + around.y + around.z) / 3.0;
+  normal = normalize(vec3((around.y + around.z - 2.0 * around.x) / 3.0, e, (around.z - around.y) / 1.7320508));
 }
 
 // c : climat en p, d'après les champs de biomes fields
@@ -52,7 +53,7 @@ Surface surfaceAt(vec3 p, Fields fields, vec3 c, float t) {
   float heights[6];
   float wallSlope;
   bool wall;
-  for (int i = 0; i < 6; i++) {
+  for (int i = 0; i < 6 + uZero; i++) {
     if (i == 4 && p.y < uSnow + SNOW_LINE_SHIFT - SNOW_REACH) continue;
     if (i == 5 && !wall && c.x <= HILL_LEVEL[0]) break;
     vec2 x = p.xz + e * vec2(i == 1, i == 2);
@@ -94,7 +95,7 @@ Surface surfaceAt(vec3 p, Fields fields, vec3 c, float t) {
 float colorVariation(vec2 x) {
   vec2 q = x / uScale;
   float a = 0.0, b = 1.0, norm = 0.0;
-  for (int i = 0; i < 8; i++) {
+  for (int i = 0; i < 8 + uZero; i++) {
     if (i >= 4) {
       a += b * noised(uOctFrac[i] + q + vec2(17.3, -9.1), uOctCell[i]).x;
       norm += b;
@@ -111,7 +112,7 @@ float vegetationNoise(vec2 x, vec2 offset, int first, int last, float gain, floa
   vec2 q = x / uScale;
   float wavelength = uScale;
   float a = 0.0, b = 1.0, norm = 0.0;
-  for (int i = 0; i <= last; i++) {
+  for (int i = 0; i <= last + uZero; i++) {
     if (i >= first) {
       float fade = smoothstep(2.0 * footprint, 4.0 * footprint, wavelength);
       if (fade > 0.0) a += fade * b * noised(uOctFrac[i] + q + offset, uOctCell[i]).x;
@@ -220,8 +221,8 @@ vec3 windRipples(vec2 x, int octave, vec2 wind, float sinuosity) {
   uvec2 cell = uvec2(ivec2(fl)) + uOctCell[octave] + 40503u;
   vec2 wave = vec2(0.0), dx = vec2(0.0), dy = vec2(0.0);
   float total = 0.0;
-  for (int j = -1; j <= 1; j++) {
-    for (int i = -1; i <= 1; i++) {
+  for (int j = -1; j <= 1 + uZero; j++) {
+    for (int i = -1; i <= 1 + uZero; i++) {
       vec4 r = randomBytes(hashBits(cell + uvec2(ivec2(i, j))));
       vec2 d = f - vec2(i, j) - 0.25 - 0.5 * r.xy;
       // Fenêtre de rayon 1,25 (au-delà, la cellule n'est plus visitée)
@@ -269,8 +270,8 @@ vec2 avalancheStreaks(vec2 x, int octave, vec2 down, out vec2 across) {
   vec2 f = q - fl;
   uvec2 cell = uvec2(ivec2(fl)) + uOctCell[octave] + 7919u;
   vec2 streak = vec2(0.0);
-  for (int j = -1; j <= 1; j++) {
-    for (int i = -1; i <= 1; i++) {
+  for (int j = -1; j <= 1 + uZero; j++) {
+    for (int i = -1; i <= 1 + uZero; i++) {
       vec4 r = randomBytes(hashBits(cell + uvec2(ivec2(i, j))));
       vec2 d = f - vec2(i, j) - r.xy;
       float width = mix(0.12, 0.35, r.w);
@@ -309,7 +310,7 @@ vec3 ergDetail(vec2 x, vec3 normal, vec2 view, float footprint, float depthFootp
       detail += coarseFade * vec3(0.25 * (ripple.x - 0.4), ERG_COARSE_RIPPLE_HEIGHT * ripple.yz);
     }
     float patches = octaveNoise(x, ERG_RIPPLE_OCTAVE - 3, vec2(-2.9, 5.7)).x;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 2 + uZero; i++) {
       float wavelength = cell / exp2(float(2 * i)) / ERG_RIPPLES_PER_CELL;
       float fade = (1.0 - lee) * smoothstep(2.5 * pixel, 6.0 * pixel, wavelength);
       if (fade <= 0.0) break;
@@ -379,7 +380,7 @@ void addStones(vec2 x, int octave, float density, float chunky, vec3 ground, vec
   float best = 0.0, cover = 0.0, tint = 1.0, shade = 0.0, contact = 0.0;
   vec2 slope = vec2(0.0);
   // Une pierre ne dépasse pas une demi-cellule autour de son centre : quatre cellules suffisent
-  for (int k = 0; k < 4; k++) {
+  for (int k = 0; k < 4 + uZero; k++) {
     ivec2 corner = ivec2(k & 1, k >> 1);
     uint bits = hashBits(base + uvec2(corner));
     vec4 r = randomBytes(bits);
@@ -449,7 +450,7 @@ vec3 bareGround(vec2 x, float footprint, out float patches) {
   float wavelength = uScale;
   vec3 ground = vec3(0.0);
   patches = 0.0;
-  for (int i = 0; i <= GROUND_LAST_OCTAVE; i++) {
+  for (int i = 0; i <= GROUND_LAST_OCTAVE + uZero; i++) {
     if (i >= GROUND_FIRST_OCTAVE) {
       float fade = smoothstep(2.0 * footprint, 4.0 * footprint, wavelength);
       if (fade <= 0.0) break;
@@ -472,7 +473,7 @@ vec2 regGravel(vec2 x, float depthFootprint, out float tint) {
   vec2 slope = vec2(0.0);
   tint = 0.97;
   float threshold = 0.15 - 0.25 * octaveNoise(x, 10, vec2(4.4, -6.2)).x;
-  for (int octave = 15; octave <= 17; octave++) {
+  for (int octave = 15; octave <= 17 + uZero; octave++) {
     float cell = uScale / exp2(float(octave));
     float fade = smoothstep(2.0 * depthFootprint, 5.0 * depthFootprint, cell);
     if (fade <= 0.0) break;
@@ -530,7 +531,7 @@ vec4 rockGrain(vec3 p, int i, uvec3 scale, float warp) {
 vec3 rockMatter(vec3 p, vec3 normal, float stain, float footprint, float weight, inout vec3 col) {
   vec3 bumps = vec3(0.0);
   float large = 0.0;
-  for (int i = 0; i < ROCK_GRAIN_SCALES.length(); i++) {
+  for (int i = 0; i < ROCK_GRAIN_SCALES.length() + uZero; i++) {
     int octave = ROCK_OCTAVES - 2 + (i & 1);
     float wavelength = ROCK_WAVELENGTHS[octave] / float(ROCK_GRAIN_SCALES[i]);
     float fade = smoothstep(2.0 * footprint, 4.0 * footprint, wavelength);
@@ -619,7 +620,7 @@ Hillside hillside(vec3 p, vec3 c, Hill relief, float variation, float footprint,
   vec2 down = incline;
   vec2 carved = vec2(0.0);
   float depth = RILL_DEPTH;
-  for (int i = 0; i <= RILL_LAST_OCTAVE; i++) {
+  for (int i = 0; i <= RILL_LAST_OCTAVE + uZero; i++) {
     if (i >= RILL_FIRST_OCTAVE) {
       float fade = smoothstep(2.0 * footprint, 5.0 * footprint, 0.6 * wavelength);
       if (fade <= 0.0) break;
@@ -729,7 +730,7 @@ PlantHit tracePlants(vec2 q, uvec2 cell, vec2 m, float from, uint self, Species 
   float first = floor(high.y - way * reach), last = floor(low.y + way * reach);
   int rows = min(int(abs(last - first)) + 1, 6);
   float run = low.y - high.y;
-  for (int j = 0; j < rows; j++) {
+  for (int j = 0; j < rows + uZero; j++) {
     float row = first + way * float(j);
     // Les rangées suivantes ne contiennent que des plantes rencontrées plus bas
     if (hit.cover > 0.0) {
@@ -737,7 +738,7 @@ PlantHit tracePlants(vec2 q, uvec2 cell, vec2 m, float from, uint self, Species 
       if ((entry - high.y) * way > 0.0 && hit.height > mix(top, from, clamp((entry - high.y) / run, 0.0, 1.0))) break;
     }
     float across = floor(mix(high.x, low.x, abs(run) > 1e-4 ? clamp((row + 0.5 - high.y) / run, 0.0, 1.0) : 0.5));
-    for (int i = -1; i <= 1; i++) {
+    for (int i = -1; i <= 1 + uZero; i++) {
       vec2 corner = vec2(across + float(i), row);
       if (swap) corner = corner.yx;
       uint bits = hashBits(cell + uvec2(ivec2(corner)));
@@ -852,7 +853,7 @@ void addPlants(vec2 x, float layerOctave, uint scale, Species species, float den
       } else {
         // Feuillage confus : masses à peine marquées, puis rameaux qui déchiquettent la silhouette et y font des trouées
         vec4 n[2];
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < 2 + uZero; i++) {
           float scale = i == 0 ? 3.1 : 7.3;
           n[i] = grainNoise(scale * hit.side, uvec3(hit.bits, 7u, 11u + uint(i))) * smoothstep(1.0, 2.5, size / (scale * width));
         }
@@ -893,7 +894,7 @@ void addPlants(vec2 x, float layerOctave, uint scale, Species species, float den
 float meadowHeight(vec2 places[MEADOW_OCTAVES.length()], vec2 slants[MEADOW_OCTAVES.length()], float h,
   float fade[MEADOW_OCTAVES.length()]) {
   float height = 0.5;
-  for (int i = 0; i < fade.length(); i++) {
+  for (int i = 0; i < fade.length() + uZero; i++) {
     if (fade[i] <= 0.0) break;
     height += fade[i] * hybridNoised(places[i] + slants[i] * h, uOctCell[int(MEADOW_OCTAVES[i])], 0.7).x;
   }
@@ -909,7 +910,7 @@ const vec3 MEADOW_MEAN = vec3(0.59, 0.82, 0.0);
 vec3 meadow(vec2 x, float tall, vec3 ground, vec3 view, float footprint) {
   const int LAST = MEADOW_OCTAVES.length() - 1;
   float fade[MEADOW_OCTAVES.length()];
-  for (int i = 0; i <= LAST; i++) {
+  for (int i = 0; i <= LAST + uZero; i++) {
     fade[i] = MEADOW_WEIGHTS[i] * smoothstep(1.5 * footprint, 4.0 * footprint, uScale / exp2(MEADOW_OCTAVES[i]));
   }
   if (fade[0] <= 0.0) return MEADOW_MEAN;
@@ -917,7 +918,7 @@ vec3 meadow(vec2 x, float tall, vec3 ground, vec3 view, float footprint) {
   vec2 toEye = tall * plantSlant(-view, ground, 1.0, MEADOW_REACH);
   vec2 toSun = 0.25 * tall * plantSlant(uSunDir, ground, 1.0, MEADOW_REACH);
   vec2 places[MEADOW_OCTAVES.length()], slants[MEADOW_OCTAVES.length()], suns[MEADOW_OCTAVES.length()];
-  for (int i = 0; i <= LAST; i++) {
+  for (int i = 0; i <= LAST + uZero; i++) {
     if (fade[i] <= 0.0) break;
     mat2 jacobian;
     places[i] = octaveSpace(x, int(MEADOW_OCTAVES[i]), jacobian);
@@ -927,7 +928,7 @@ vec3 meadow(vec2 x, float tall, vec3 ground, vec3 view, float footprint) {
   const int STEPS = 8;
   // Départ décalé d'un pixel à l'autre : les pas ne dessinent pas de tranches
   float h = 1.0 + (hash(uvec2(gl_FragCoord.xy) + 911u) - 0.5) / float(STEPS), gap = 1.0, height = 0.0;
-  for (int i = 0; i < STEPS; i++) {
+  for (int i = 0; i < STEPS + uZero; i++) {
     float previous = gap;
     height = meadowHeight(places, slants, h, fade);
     gap = h - height;
@@ -940,7 +941,7 @@ vec3 meadow(vec2 x, float tall, vec3 ground, vec3 view, float footprint) {
   h = clamp(h, 0.0, 1.0);
   // Nuance propre à chaque brin
   float blade = 0.0;
-  for (int j = 0; j <= LAST; j++) {
+  for (int j = 0; j <= LAST + uZero; j++) {
     if (fade[j] <= 0.0) break;
     vec2 at = places[j] + slants[j] * h;
     places[j] = at + suns[j];
@@ -1071,7 +1072,7 @@ Snow snowCover(vec3 p, Surface s, vec3 c, float pebbles, float footprint, float 
   vec2 q = p.xz / uScale;
   mat2 jacobian = mat2(1.0 / uScale);
   float wavelength = uScale, amplitude = SNOW_FRAY;
-  for (int i = 0; i <= SNOW_LAST_OCTAVE; i++) {
+  for (int i = 0; i <= SNOW_LAST_OCTAVE + uZero; i++) {
     if (i >= SNOW_FIRST_OCTAVE) {
       float fade = smoothstep(1.5 * edge, 3.0 * edge, wavelength);
       if (fade > 0.0) {
@@ -1197,7 +1198,9 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
       // de p n'est exacte qu'à la précision d'impact du rayon, de plusieurs mètres au loin
       vec2 beyond = p.xz + normalize(s.coarse.xz + 1e-6) * max(4.0 + 18.0 * ragged, 0.3);
       float octaves = min(lod(t), 9.0), wallSlope;
-      float drop = terrain(p.xz, c, octaves, wallSlope) - terrain(beyond, c, octaves, wallSlope);
+      vec2 edge;
+      for (int i = 0; i < 2 + uZero; i++) edge[i] = terrain(i == 0 ? p.xz : beyond, c, octaves, wallSlope);
+      float drop = edge.x - edge.y;
       vegetation *= 1.0 - rim * smoothstep(1.5, 4.0, drop);
     }
     vegetation *= (1.0 - strand) * (1.0 - rubble);
@@ -1279,7 +1282,7 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
       vec2 sunPlane = uSunDir.xz - s.coarse.xz * (uSunDir.y + sunHeight) / (1.0 + s.coarse.y);
       vec3 sun = vec3(normalize(sunPlane + 1e-5), max(sunHeight, 0.0) / max(length(sunPlane), 1e-3));
       float chunky = smoothstep(HILL_LEVEL[0], HILL_LEVEL[1], c.x);
-      for (int i = 0; detailed && i < STONE_DENSITY.length(); i++) {
+      for (int i = 0; detailed && i < STONE_DENSITY.length() + uZero; i++) {
         float local = i < 3 ? 0.5 * rubble - 0.4 * strand - 0.35 * vegetation * smoothstep(0.0, 0.2, desert) : 0.0;
         addStones(p.xz, STONE_OCTAVE + i, min(density + STONE_DENSITY[i] + local, 1.0), chunky, s.coarse, sun, plantFootprint, stones);
       }
@@ -1370,7 +1373,7 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
       // Des plus hautes aux plus basses : arbres, jeunes arbres des massifs, buissons, touffes de deux tailles. Une
       // boucle plutôt que des appels successifs : dupliqué, le code ralentirait tout le shader
       float densities[PLANT_OCTAVES.length()] = float[](trees, vegetation * forest * mix(0.6, 1.0, inland), bushes, 0.6 * tufts, tufts);
-      for (int layer = 0; layer < densities.length(); layer++) {
+      for (int layer = 0; layer < densities.length() + uZero; layer++) {
         if (layer == 2) {
           treeCover = plants.cover;
           treeGround = plants.ground;
@@ -1476,7 +1479,7 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
       float scatter = 0.08 + 0.5 * lap + 0.3 * wave + 0.45 * exp(-6.0 * abs(line)) - 0.3 * erg;
       Stones shells = Stones(0.0, vec2(0.0), 1.0, 1.0);
       vec3 sun = vec3(normalize(uSunDir.xz + 1e-5), uSunDir.y / max(length(uSunDir.xz), 1e-3));
-      for (int i = 0; detailed && i < 3; i++) addStones(p.xz, BEACH_STONE_OCTAVE + i, scatter, 0.0, s.coarse, sun, sqrt(footprint * depthFootprint), shells);
+      for (int i = 0; detailed && i < 3 + uZero; i++) addStones(p.xz, BEACH_STONE_OCTAVE + i, scatter, 0.0, s.coarse, sun, sqrt(footprint * depthFootprint), shells);
       if (shells.cover > 0.0 || shells.sunlit < 1.0) {
         col = mix(col, mix(vec3(0.3, 0.27, 0.23), vec3(0.7, 0.66, 0.58), smoothstep(0.9, 1.15, shells.tint)), 0.8 * beach * shells.cover);
         col *= mix(1.0, shells.tint, 0.7 * beach);
@@ -1578,14 +1581,14 @@ vec2 waveSlope(vec2 x, float footprint, float sea, out float variance) {
   float wavelength = uScale;
   vec2 slope = vec2(0.0);
   variance = WAVE_CAPILLARY * WAVE_CAPILLARY;
-  for (int i = 0; i <= WAVE_LAST_OCTAVE; i++) {
+  for (int i = 0; i <= WAVE_LAST_OCTAVE + uZero; i++) {
     if (i == SWELL_OCTAVE && sea > 0.0) {
       float rms = sea * SWELL_SLOPE;
       float fade = smoothstep(3.0 * footprint, 6.0 * footprint, wavelength / SWELL_PER_CELL);
       // Deux trains qui se croisent sous un angle faible
       if (fade > 0.0) {
         float groups = 1.0 + 0.8 * octaveNoise(x, SWELL_OCTAVE - 2, vec2(8.8, 3.1)).x;
-        for (int k = 0; k < 2; k++) {
+        for (int k = 0; k < 2 + uZero; k++) {
           vec2 dir = normalize(SWELL_DIR + (k == 0 ? 0.12 : -0.45) * vec2(-SWELL_DIR.y, SWELL_DIR.x));
           vec2 across = 6.2831853 * SWELL_PER_CELL * wavelength * (jacobian * dir);
           vec3 n = gullyNoised(uOctFrac[i] + q + vec2(5.7, 11.3) * float(k + 1), uOctCell[i] + uint(k) * 977u, across, 0.0);
@@ -1711,7 +1714,7 @@ vec3 shadeWater(vec3 p, vec3 rd, float t, WaterSurface water, vec3 reflection) {
     Stones stones = Stones(0.0, vec2(0.0), 1.0, 1.0);
     vec3 sunSlope = vec3(normalize(uSunDir.xz + 1e-5), uSunDir.y / max(length(uSunDir.xz), 1e-3));
     float silt = vegetationNoise(p.xz, vec2(33.8, -12.6), 8, 13, 0.75, depthFootprint);
-    for (int i = cliffy > 0.0 ? 0 : 3; i < STONE_DENSITY.length(); i++) {
+    for (int i = cliffy > 0.0 ? 0 : 3; i < STONE_DENSITY.length() + uZero; i++) {
       addStones(p.xz, STONE_OCTAVE + i, min(0.4 + silt + (i < 3 ? 0.9 : 0.45) * cliffy - mix(0.7, 0.3, cliffy) * depth + STONE_DENSITY[i], 1.0), 0.0, vec3(0.0, 1.0, 0.0), sunSlope,
         sqrt(footprint * depthFootprint), stones);
     }
@@ -1730,8 +1733,9 @@ vec3 shadeWater(vec3 p, vec3 rd, float t, WaterSurface water, vec3 reflection) {
     if (depth < 4.0) {
       const float e = 8.0;
       float coarse = min(octaves, 8.0);
-      float h = terrain(p.xz, fields, coarse);
-      vec2 uphill = (vec2(terrain(p.xz + vec2(e, 0.0), fields, coarse), terrain(p.xz + vec2(0.0, e), fields, coarse)) - h) / e;
+      vec3 shoal;
+      for (int i = 0; i < 3 + uZero; i++) shoal[i] = terrain(p.xz + e * vec2(i == 1, i == 2), fields, coarse);
+      vec2 uphill = (shoal.yz - shoal.x) / e;
       foam = sea * (1.0 - smoothstep(2.0, 4.0, depth)) * surf(p.xz, -depth, uphill, cliffy, sqrt(footprint * depthFootprint)).foam;
     }
   }
@@ -1767,7 +1771,7 @@ vec3 addReeds(vec3 col, vec3 p, vec3 rd, float t) {
   float stride = reach / float(REED_SECTIONS);
   float open = 1.0;
   vec3 stems = vec3(0.0);
-  for (int k = 0; k < REED_SECTIONS && open > 0.03; k++) {
+  for (int k = 0; k < REED_SECTIONS + uZero && open > 0.03; k++) {
     float from = stride * float(k);
     vec2 middle = start + ahead * (from + 0.5 * stride);
     // Massifs espacés, les pieds dans l'eau ou juste au bord
@@ -1783,9 +1787,9 @@ vec3 addReeds(vec3 col, vec3 p, vec3 rd, float t) {
     vec2 rate = 1.0 / max(abs(dir), 1e-4);
     vec2 next = (stepDir * (cell - q) + 0.5 * stepDir + 0.5) * rate;
     float traveled = 0.0;
-    for (int i = 0; i < REED_CELLS && traveled < stride * scale; i++) {
+    for (int i = 0; i < REED_CELLS + uZero && traveled < stride * scale; i++) {
       vec4 bits = randomBytes(hashBits(uvec2(ivec2(cell)) + uOctCell[REED_OCTAVE] + 31337u));
-      for (int j = 0; j < REED_STEMS; j++) {
+      for (int j = 0; j < REED_STEMS + uZero; j++) {
         vec4 stem = fract(bits * (1.0 + 6.0 * float(j)) + 0.37 * float(j));
         if (stem.w > beds) continue;
         vec2 foot = cell + stem.xy - q0;

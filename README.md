@@ -150,6 +150,9 @@ Chaque push sur `main` est testé, construit et publié sur la branche `gh-pages
 48. **Lecture GPU → CPU asynchrone (« sondes »)** : `readPixels` vers un PBO, `fenceSync` puis `getBufferSubData`,
     floats empaquetés bit à bit dans du RGBA8.
 49. **Assemblage modulaire des shaders**, constantes TypeScript injectées en tête du GLSL.
+50. **Démarrage par étapes** (`Renderer.create`, `loading.ts`) : compilation parallèle (`KHR_parallel_shader_compile`), puis
+    un dessin d'un pixel par programme, car certains pilotes n'achèvent la compilation qu'à ce moment, page figée. Les
+    boucles bornées par `uZero`, toujours nul, ne sont pas déroulées : la compilation en est plus courte.
 
 ## Le relief n'existe qu'en GLSL
 
@@ -173,6 +176,7 @@ src/
 ├── main.ts          Assemblage : canvas, caméra, panneau, boucle d'animation
 ├── params.ts        Réglages modifiables depuis le panneau
 ├── gui.ts           Panneau de réglages (lil-gui)
+├── loading.ts       Écran d'attente du premier chargement
 ├── camera.ts        Caméra de vol libre, sondes du sol et du soleil, vue transmise au shader
 ├── scheduler.ts     Ordonnancement des images : aperçu adaptatif, image nette par bandes, export
 ├── hud.ts           Texte du HUD

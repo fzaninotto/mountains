@@ -1,7 +1,5 @@
-import './style.css';
 import { params } from './params';
 import { FlyCamera } from './camera';
-import { Renderer } from './render/renderer';
 import { FrameScheduler } from './scheduler';
 import { createGui } from './gui';
 import { updateHud } from './hud';
@@ -9,6 +7,7 @@ import { applyStartView, viewHash } from './viewUrl';
 import { runBenchmark } from './bench';
 import { runCapture } from './capture';
 import { runProbeTest } from './probeTest';
+import { loadRenderer, hideLoading } from './loading';
 
 /** Rayon (m) dans lequel « Aller ailleurs » choisit une position. */
 const TELEPORT_RANGE = 500_000;
@@ -17,7 +16,7 @@ const ARRIVAL_ALTITUDE = 400;
 
 const canvas = document.querySelector<HTMLCanvasElement>('#view')!;
 const hud = document.querySelector<HTMLElement>('#hud')!;
-const renderer = new Renderer(canvas);
+const renderer = await loadRenderer(canvas);
 const camera = new FlyCamera(canvas, renderer);
 // L'URL suit la vue chaque fois qu'une image nette est terminée
 const scheduler = new FrameScheduler(renderer, canvas, camera, () => history.replaceState(null, '', viewHash(camera)));
@@ -45,6 +44,8 @@ const gui = createGui({
 // #capture rend et enregistre les vues de captures/views.json (développement seulement) ;
 // #probe-test compare les sondes GPU à des altitudes de référence
 const benchmark = new URLSearchParams(window.location.hash.slice(1));
+let loading = true;
+if (['bench', 'capture', 'probe-test'].some((mode) => benchmark.has(mode))) hideLoading();
 if (benchmark.has('bench')) {
   runBenchmark(renderer, camera, hud, benchmark.has('save'));
 } else if (benchmark.has('capture')) {
@@ -64,5 +65,9 @@ function frame(now: number) {
   if (camera.sync() || moved) scheduler.invalidate();
   scheduler.frame(now);
   updateHud(hud, camera, scheduler.status());
+  if (loading && scheduler.hasImage()) {
+    loading = false;
+    hideLoading();
+  }
   requestAnimationFrame(frame);
 }

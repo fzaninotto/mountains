@@ -61,3 +61,7 @@ const float TMAX = 80000.0;
 float pixelAngle;
 float lodPixelAngle;
 vec3 sunCol;
+
+// Toujours nul, ce que le compilateur ignore : ajouté à la borne d'une boucle, il l'empêche de la dérouler. Déroulées, elles
+// allongeraient la compilation du shader, pendant laquelle la page est figée
+uniform int uZero;

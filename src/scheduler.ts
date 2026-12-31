@@ -103,6 +103,11 @@ export class FrameScheduler {
     };
   }
 
+  /** Une première image est à l'écran. */
+  hasImage(): boolean {
+    return this.shown !== null;
+  }
+
   /** État affiché dans le HUD. */
   status(): string {
     const exportJob = this.exportJob;

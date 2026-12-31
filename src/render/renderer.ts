@@ -84,6 +84,38 @@ function halton(index: number, base: number): number {
   return result;
 }
 
+/** Étapes de Renderer.create(), dans l'ordre. */
+export type LoadingStep = 'compile' | 'probes' | 'terrain';
+
+const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Attend que la page se soit redessinée ; dans un onglet caché, où elle ne se redessine pas, un court délai. */
+function nextPaint(): Promise<void> {
+  const painted = new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  return Promise.race([painted, delay(200)]);
+}
+
+/** Lance la compilation d'un programme plein écran, sans en attendre la fin (voir checkProgram). */
+function startProgram(gl: WebGL2RenderingContext, fragmentSource: string): WebGLProgram {
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, vertexSource], [gl.FRAGMENT_SHADER, fragmentSource]] as const) {
+    const shader = gl.createShader(type);
+    if (!shader) throw new Error('createShader');
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  return program;
+}
+
+/** Lève une erreur, avec le journal du compilateur, si le programme n'a pas pu être compilé ou lié. */
+function checkProgram(gl: WebGL2RenderingContext, program: WebGLProgram) {
+  if (gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+  const logs = (gl.getAttachedShaders(program) ?? []).map((shader) => gl.getShaderInfoLog(shader));
+  throw new Error([...logs, gl.getProgramInfoLog(program)].filter(Boolean).join('\n') || 'link');
+}
+
 type TerrainUniforms = Record<(typeof TERRAIN_UNIFORMS)[number], WebGLUniformLocation | null>;
 
 /**
@@ -93,12 +125,8 @@ type TerrainUniforms = Record<(typeof TERRAIN_UNIFORMS)[number], WebGLUniformLoc
 export class Renderer {
   /** Taille maximale d'une cible, pour l'export. */
   readonly maxSize: number;
-  private readonly gl: WebGL2RenderingContext;
-  private readonly terrainProgram: WebGLProgram;
   private readonly uniforms: TerrainUniforms;
-  private readonly blitProgram: WebGLProgram;
   private readonly sourceScale: WebGLUniformLocation | null;
-  private readonly probeProgram: WebGLProgram;
   private readonly probeUniforms: TerrainUniforms;
   private readonly probeTarget: Target;
   private fence: WebGLSync | null = null;
@@ -106,20 +134,59 @@ export class Renderer {
   /** Durée du dernier travail GPU terminé (ms), voir gpuIdle(). */
   lastGpuTime = 0;
 
-  constructor(canvas: HTMLCanvasElement) {
+  /**
+   * Prépare le rendu. Au premier chargement, la compilation des shaders prend plusieurs secondes ; les suivants la
+   * retrouvent dans le cache du navigateur. onStep est appelé au début de chaque étape, une fois la précédente finie.
+   */
+  static async create(canvas: HTMLCanvasElement, onStep: (step: LoadingStep) => void): Promise<Renderer> {
     const gl = canvas.getContext('webgl2', { antialias: false, depth: false });
     if (!gl) throw new Error('WebGL2 non disponible');
-    this.gl = gl;
+    onStep('compile');
+    const programs = [TERRAIN_SOURCE, blitSource, PROBE_SOURCE].map((source) => startProgram(gl, source));
+    await nextPaint();
+    // Lire l'état d'un programme inachevé bloquerait la page : on attend que le navigateur annonce la fin
+    const parallel = gl.getExtension('KHR_parallel_shader_compile');
+    if (parallel) {
+      while (!programs.every((p) => gl.getProgramParameter(p, parallel.COMPLETION_STATUS_KHR))) await delay(20);
+    }
+    programs.forEach((program) => checkProgram(gl, program));
+    const [terrain, blit, probe] = programs;
+    const renderer = new Renderer(gl, terrain, blit, probe);
+    // Certains pilotes (Metal) n'achèvent la compilation qu'au premier dessin, et toute la page se fige pendant ce temps,
+    // animations comprises : l'étape doit être affichée avant
+    onStep('probes');
+    await nextPaint();
+    await renderer.warmUp(probe);
+    onStep('terrain');
+    await nextPaint();
+    await renderer.warmUp(terrain);
+    return renderer;
+  }
+
+  private constructor(
+    private readonly gl: WebGL2RenderingContext,
+    private readonly terrainProgram: WebGLProgram,
+    private readonly blitProgram: WebGLProgram,
+    private readonly probeProgram: WebGLProgram,
+  ) {
     this.maxSize = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_VIEWPORT_DIMS)[0]);
-    this.terrainProgram = this.createProgram(TERRAIN_SOURCE);
     this.uniforms = this.uniformLocations(this.terrainProgram);
-    this.blitProgram = this.createProgram(blitSource);
     this.sourceScale = gl.getUniformLocation(this.blitProgram, 'uSourceScale');
-    this.probeProgram = this.createProgram(PROBE_SOURCE);
     this.probeUniforms = this.uniformLocations(this.probeProgram);
     this.probeTarget = this.ensureTarget(null, PROBE_VALUES, MAX_PROBES);
     // Le triangle plein écran est généré par gl_VertexID : aucun tampon, mais WebGL2 exige un VAO lié
     gl.bindVertexArray(gl.createVertexArray());
+  }
+
+  /** Dessine un pixel avec ce programme et attend, sans bloquer, que le GPU l'ait fini. */
+  private async warmUp(program: WebGLProgram) {
+    const gl = this.gl;
+    gl.useProgram(program);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.probeTarget.framebuffer);
+    gl.viewport(0, 0, 1, 1);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    this.markSubmitted();
+    while (!this.gpuIdle()) await delay(5);
   }
 
   /** Renvoie une cible de la taille demandée, en réutilisant `target` si elle convient déjà. */
@@ -356,25 +423,5 @@ export class Renderer {
     gl.uniform3uiv(u.uRockCell, origins.rock.cell);
     gl.uniformMatrix3fv(u.uRockRot, false, origins.rock.rotation);
     gl.uniform1uiv(u.uDuneScale, duneScales());
-  }
-
-  private createProgram(fragmentSource: string): WebGLProgram {
-    const gl = this.gl;
-    const program = gl.createProgram();
-    gl.attachShader(program, this.compile(gl.VERTEX_SHADER, vertexSource));
-    gl.attachShader(program, this.compile(gl.FRAGMENT_SHADER, fragmentSource));
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? 'link');
-    return program;
-  }
-
-  private compile(type: GLenum, source: string): WebGLShader {
-    const gl = this.gl;
-    const shader = gl.createShader(type);
-    if (!shader) throw new Error('createShader');
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? 'compile');
-    return shader;
   }
 }
