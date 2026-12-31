@@ -95,20 +95,25 @@ float gradientNoise3(vec3 x, uvec3 cell) {
   return 1.8 * mix(mix(mix(a, b, u.x), mix(c, d, u.x), u.y), mix(mix(e, g, u.x), mix(h, k, u.x), u.y), u.z);
 }
 
-// Rides parallèles à une direction : à chaque sommet de la grille, une onde de phase aléatoire, constante le long de la
+// Rides voisines d'une direction : à chaque sommet de la grille, une onde de phase aléatoire, constante le long de la
 // pente et de crêtes espacées selon across (travers de la pente, en radians par cellule). Leur mélange fait fourcher et
-// s'interrompre les rides. Avec dérivées, à direction constante : (valeur dans [-1, 1], d/dx, d/dy)
-vec3 gullyNoised(vec2 x, uvec2 cell, vec2 across) {
+// s'interrompre les rides ; uneven (0 à 1) donne à chaque sommet un espacement et une direction propres, sans quoi elles
+// paraissent peignées. Avec dérivées, à direction constante : (valeur dans [-1, 1], d/dx, d/dy)
+vec3 gullyNoised(vec2 x, uvec2 cell, vec2 across, float uneven) {
   vec2 fl = floor(x);
   vec2 f = x - fl;
   uvec2 i = uvec2(ivec2(fl)) + cell;
   vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
   vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
-  vec4 phase = (6.2831853 / 4294967295.0) * vec4(hashBits4(i.x + uvec4(0u, 1u, 0u, 1u), i.y + uvec4(0u, 0u, 1u, 1u)))
-    + dot(across, f) - vec4(0.0, across.x, across.y, across.x + across.y);
+  uvec4 h = hashBits4(i.x + uvec4(0u, 1u, 0u, 1u), i.y + uvec4(0u, 0u, 1u, 1u));
+  vec4 spacing = 1.0 + uneven * ((0.55 / 255.0) * vec4(h & 255u) - 0.35);
+  vec4 turn = uneven * ((0.8 / 255.0) * vec4((h >> 8u) & 255u) - 0.4);
+  // Vecteur d'onde de chaque sommet
+  vec4 kx = spacing * across.x - turn * across.y, ky = spacing * across.y + turn * across.x;
+  vec4 phase = (6.2831853 / 4294967295.0) * vec4(h) + kx * (f.x - vec4(0.0, 1.0, 0.0, 1.0)) + ky * (f.y - vec4(0.0, 0.0, 1.0, 1.0));
   vec4 v = cos(phase);
-  vec4 dv = -sin(phase);
+  vec4 dv = -sin(phase) * vec4((1.0 - u.x) * (1.0 - u.y), u.x * (1.0 - u.y), (1.0 - u.x) * u.y, u.x * u.y);
   float k1 = v.y - v.x, k2 = v.z - v.x, k4 = v.x - v.y - v.z + v.w;
-  float slope = mix(mix(dv.x, dv.y, u.x), mix(dv.z, dv.w, u.x), u.y);
-  return vec3(v.x + k1 * u.x + k2 * u.y + k4 * u.x * u.y, du * vec2(k1 + k4 * u.y, k2 + k4 * u.x) + slope * across);
+  return vec3(v.x + k1 * u.x + k2 * u.y + k4 * u.x * u.y,
+    du * vec2(k1 + k4 * u.y, k2 + k4 * u.x) + vec2(dot(dv, kx), dot(dv, ky)));
 }

@@ -11,14 +11,62 @@ float snowSmoothing(float h, float slope) {
   return SNOW_FLATTENING * smoothstep(uSnow - 100.0, uSnow + 150.0, h) * (1.0 - smoothstep(0.35, 0.7, slope));
 }
 
+// Ce dont dépendent les formes d'un versant de montagne : pente (m/m) des formes plus larges que WALL_DETAIL_WAVELENGTH,
+// nuance de la plus fine d'entre elles (190 m), et altitude (m) sans les bancs de roche
+struct Hill {
+  vec2 incline;
+  float noise;
+  float height;
+  // Part des bancs de roche : nulle sur les parois et les arêtes raides, où ils feraient des aiguilles
+  float ledges;
+};
+
+// Part du relief des bancs de roche au niveau de détail de longueur d'onde minimale minWavelength (m) : au loin,
+// l'ombrage seul le remplace (hillside)
+float ledgeRelief(float minWavelength) {
+  return 1.0 - smoothstep(0.3, 0.65, minWavelength / LEDGE_HEIGHT);
+}
+
+// Banc de roche dure en x (voir LEDGE_HEIGHT), là où une strate perce le versant : `phase`, position dans la strate, `ramp`,
+// début et fin de sa face, `presence`, sa part (0 à 1, les autres ne valent que si elle est positive), `rate`, strates
+// traversées par mètre horizontal, vers les plus hautes. Renvoie sa hauteur (m)
+float hillLedge(vec2 x, float level, Hill hill, out float phase, out vec2 ramp, out float presence, out vec2 rate) {
+  presence = 0.0;
+  float slope = length(hill.incline);
+  float rugged = smoothstep(HILL_LEVEL[0], HILL_LEVEL[1], level) * smoothstep(LEDGE_HILL_SLOPE[0], LEDGE_HILL_SLOPE[1], slope)
+    * hill.ledges * (1.0 - snowSmoothing(hill.height, slope) / SNOW_FLATTENING);
+  if (rugged <= 0.0) return 0.0;
+  uint bed;
+  vec3 p = vec3(x.x, hill.height, x.y);
+  // Tranche plane du bruit de la roche : elle fait onduler les bancs et varier leur hauteur
+  float uneven = noised(rockSpace(p, 2).xy, uRockCell[2].xy).x;
+  phase = strataPhase(p, 1.2 * hill.noise + 0.2 * uneven, bed);
+  vec4 r = randomBytes(hashBits(uvec2(bed, 31337u)));
+  // Chaque banc n'affleure que par tronçons, qui se relaient d'un banc à l'autre et s'amincissent vers leurs bouts
+  presence = smoothstep(0.0, 0.6, 0.8 * rugged - 1.45 + 1.4 * r.x + 0.6 * sin(6.0 * hill.noise + 6.2831853 * r.y) + 0.5 * uneven);
+  if (presence <= 0.0) return 0.0;
+  // La face garde la pente LEDGE_SLOPE quel que soit le versant
+  vec3 up = STRATA_AXES.x * vec3(uRockRot[0][0].y, uRockRot[0][1].y, uRockRot[0][2].y)
+    + STRATA_AXES.y * vec3(uRockRot[0][0].z, uRockRot[0][1].z, uRockRot[0][2].z);
+  rate = (up.xz + up.y * hill.incline) / ROCK_WAVELENGTHS[0];
+  float density = length(rate);
+  float height = LEDGE_HEIGHT * mix(0.25, 1.0, r.z * r.z) * presence;
+  float width = min(density * height / LEDGE_SLOPE, 0.4);
+  height = min(height, width * LEDGE_SLOPE / max(density, 1e-4));
+  ramp.x = mix(0.2, 0.5, r.w);
+  ramp.y = ramp.x + max(width, 1e-3);
+  return height * min(clamp((phase - ramp.x) / (ramp.y - ramp.x), 0.0, 1.0), (1.0 - phase) / (1.0 - ramp.y));
+}
+
 // Altitude du sol (m) en x, de climat c (climate), avec `octaves` octaves (fractionnaire : la dernière est fondue).
-// Renvoie aussi la pente (m/m), la pente des grandes formes seules (wallSlope), qui varie lentement, et devant une
+// Sans les bancs de roche, que seules ajoutent la surface vue et la sonde du sol (ledgeHeight) : recopiés dans chaque
+// appel, ils ralentiraient tout le shader. Renvoie aussi la pente (m/m), la pente des grandes formes seules (wallSlope), qui varie lentement, et devant une
 // falaise, sa distance horizontale (approchée), l'altitude de son sommet et la pente de sa face (cliffFront).
 // Si le sol sans dunes est plus bas que aboveDunes, elles ne sont pas évaluées : l'altitude renvoyée est leur borne
 // haute (surfaceDistance).
 // fBm à dérivées : la pente accumulée atténue les octaves suivantes, ce qui imite l'érosion.
 float terrainHeight(vec2 x, vec3 c, float octaves, float aboveDunes, out vec2 slope, out float wallSlope, out vec3 cliffFront,
-  out float duneCover) {
+  out float duneCover, out Hill hill) {
   float level = c.x;
   float sand = duneWeight(level, c.y);
   duneCover = 0.0;
@@ -41,7 +89,7 @@ float terrainHeight(vec2 x, vec3 c, float octaves, float aboveDunes, out vec2 sl
   float wear = SLOPE_WEAR * smoothstep(MOUNTAIN_WEAR_LEVEL[0], MOUNTAIN_WEAR_LEVEL[1], level);
   // Travers de la pente (×fréquence des ravines) et abondance de la roche, figés avant les ravines
   vec2 contour = vec2(0.0);
-  float outcrop = 0.0, previous = 0.0;
+  float outcrop = 0.0, previous = 0.0, uneven = 1.0;
   // Altitude des grandes formes seules, figée en même temps que wallSlope
   float coarseHeight;
   wallSlope = -1.0;
@@ -80,7 +128,7 @@ float terrainHeight(vec2 x, vec3 c, float octaves, float aboveDunes, out vec2 sl
     } else {
       d += dv;
     }
-    float amplitude = w * b * mix(1.0 / (1.0 + dot(d, d) + crestSlope), ROCK_ROUGHNESS, steep);
+    float amplitude = w * b * mix(1.0 / (1.0 + dot(d, d) + crestSlope), ROCK_ROUGHNESS[1], steep);
     a += amplitude * v;
     grad += amplitude * (transpose(jacobian) * dv);
     b *= gain;
@@ -89,6 +137,8 @@ float terrainHeight(vec2 x, vec3 c, float octaves, float aboveDunes, out vec2 sl
     wavelength *= 0.5;
   }
 
+  // Rudesse de la roche, pleine sur les flancs des massifs : ailleurs, elle planterait des pitons isolés
+  float roughness = mix(ROCK_ROUGHNESS[0], ROCK_ROUGHNESS[1], smoothstep(CRAG_BASE[0], CRAG_BASE[1], height * length(grad)));
   for (int i = ALPINE_OCTAVES; i < MAX_OCTAVES; i++) {
     float w = clamp(octaves - float(i), 0.0, 1.0);
     if (w <= 0.0) break;
@@ -97,6 +147,8 @@ float terrainHeight(vec2 x, vec3 c, float octaves, float aboveDunes, out vec2 sl
     if (wallSlope < 0.0 && wavelength < WALL_DETAIL_WAVELENGTH) {
       wallSlope = height * length(grad);
       coarseHeight = base + height * a;
+      hill.incline = height * grad;
+      hill.noise = previous;
     }
     if (localSlope < 0.0 && wavelength < WALL_LOCAL_WAVELENGTH) localSlope = height * length(grad);
     float rockSlope = wavelength < WALL_DETAIL_WAVELENGTH ? wallSlope : height * length(grad);
@@ -114,10 +166,12 @@ float terrainHeight(vec2 x, vec3 c, float octaves, float aboveDunes, out vec2 sl
     bool crag = gully && wavelength > CRAG_MIN_WAVELENGTH;
     if (ridged < 1.0 || crag) {
       vec3 n = noised(uOctFrac[i] + q, uOctCell[i]);
-      float fold = crag ? ridged * CRAG_AMPLITUDE : 0.0;
+      float fold = crag ? ridged * CRAG_AMPLITUDE * roughness : 0.0;
       v = (1.0 - ridged) * n.x + fold * (1.0 - 2.0 * abs(n.x));
       dv = (1.0 - ridged - 2.0 * fold * n.x / sqrt(n.x * n.x + RIDGE_SIGN_SOFTNESS)) * n.yz;
       if (!gully) previous = n.x;
+      // Ravines interrompues ou approfondies le long de la pente, sans quoi elles rayeraient toute une face
+      if (crag) uneven = mix(0.5, 1.2, smoothstep(-0.5, 0.2, n.x));
     }
     if (ridged > 0.0) {
       if (outcrop == 0.0) {
@@ -126,18 +180,18 @@ float terrainHeight(vec2 x, vec3 c, float octaves, float aboveDunes, out vec2 sl
         contour = mix(GULLY_FREQUENCY[0], GULLY_FREQUENCY[1], size) * normalize(vec2(-grad.y, grad.x));
         outcrop = mix(GULLY_AMPLITUDE[0], GULLY_AMPLITUDE[1], size);
       }
-      vec3 n = gullyNoised(uOctFrac[i] + q, uOctCell[i], (jacobian * contour) * wavelength);
+      vec3 n = gullyNoised(uOctFrac[i] + q, uOctCell[i], (jacobian * contour) * wavelength, 1.0);
       // Arêtes vives entre des ravines arrondies, au signe adouci : avec sign(n.x), la pente accumulée (donc l'érosion
       // des octaves suivantes) sauterait le long de chaque arête, et le relief y ferait une marche
-      v += ridged * outcrop * (1.0 - 2.0 * abs(n.x));
-      dv += ridged * outcrop * -2.0 * (n.x / sqrt(n.x * n.x + RIDGE_SIGN_SOFTNESS)) * n.yz;
+      v += ridged * uneven * outcrop * (1.0 - 2.0 * abs(n.x));
+      dv += ridged * uneven * outcrop * -2.0 * (n.x / sqrt(n.x * n.x + RIDGE_SIGN_SOFTNESS)) * n.yz;
     }
     d += dv;
 
     // L'atténuation par les dérivées accumulées imite l'érosion (vallées, versants doux). Sur les pentes raides, la
     // roche reste à nu : les grandes octaves gardent leur amplitude, les plus fines que les ravines presque rien
     float erosion = 1.0 / (1.0 + dot(d, d) + crestSlope + (wavelength < WALL_DETAIL_WAVELENGTH ? wear : 0.0));
-    float amplitude = w * b * mix(erosion, wavelength > GULLY_MIN_WAVELENGTH ? ROCK_ROUGHNESS : SLOPE_ROUGHNESS, steep);
+    float amplitude = w * b * mix(erosion, wavelength > GULLY_MIN_WAVELENGTH ? roughness : SLOPE_ROUGHNESS, steep);
     // Sur les parois, le détail fin vient du bruit 3D (surfaceDistance) : un champ de hauteur s'y étirerait
     if (wavelength < WALL_DETAIL_WAVELENGTH) amplitude *= 1.0 - (gully ? 1.0 - GULLY_WALL : 1.0) * smoothstep(WALL_SLOPE[0], WALL_SLOPE[1], rockSlope);
     if (wavelength < WALL_LOCAL_WAVELENGTH) amplitude *= 1.0 - smoothstep(WALL_LOCAL_SLOPE[0], WALL_LOCAL_SLOPE[1], localSlope);
@@ -156,7 +210,12 @@ float terrainHeight(vec2 x, vec3 c, float octaves, float aboveDunes, out vec2 sl
   if (wallSlope < 0.0) {
     wallSlope = length(slope);
     coarseHeight = h;
+    hill.incline = slope;
+    hill.noise = previous;
   }
+  hill.height = h;
+  hill.ledges = (1.0 - smoothstep(WALL_SLOPE[0], WALL_SLOPE[1], wallSlope))
+    * (1.0 - smoothstep(0.7 * WALL_LOCAL_SLOPE[0], 0.8 * WALL_LOCAL_SLOPE[1], localSlope));
   // La face d'une falaise est une paroi : sa vraie pente compte pour la distance, et elle est creusée en 3D.
   // Le gradient des grandes formes prend la direction de la pente complète, à peine différente près des côtes
   vec2 coarseGrad = slope * (wallSlope / max(length(slope), 1e-6));
@@ -180,11 +239,21 @@ float terrainHeight(vec2 x, vec3 c, float octaves, float aboveDunes, out vec2 sl
   return h + duneSand(x, minWavelength, erg, contact);
 }
 
+// Hauteur (m) à ajouter au sol pour les bancs de roche, tant qu'ils se voient
+float ledgeHeight(vec2 x, float level, float octaves, Hill hill) {
+  float relief = ledgeRelief(uScale * exp2(-octaves));
+  if (relief <= 0.0 || level <= HILL_LEVEL[0]) return 0.0;
+  float phase, presence;
+  vec2 ramp, rate;
+  return relief * hillLedge(x, level, hill, phase, ramp, presence, rate);
+}
+
 float terrain(vec2 x, vec3 c, float octaves, out float wallSlope) {
   vec2 slope;
   vec3 cliffFront;
   float duneCover;
-  return terrainHeight(x, c, octaves, -1e9, slope, wallSlope, cliffFront, duneCover);
+  Hill hill;
+  return terrainHeight(x, c, octaves, -1e9, slope, wallSlope, cliffFront, duneCover, hill);
 }
 
 float terrain(vec2 x, float octaves) {
@@ -216,8 +285,12 @@ float surfaceDistance(vec3 p, float t, Fields fields, out vec3 cover) {
   // hors de la pénombre de softShadow()
   float aboveDunes = p.y - DUNE_MAX_HEIGHT - max(0.5 * DUNE_MAX_HEIGHT, 0.05 * t);
   vec3 c = climate(fieldsNear(fields, p.xz));
+  Hill hill;
   cover.z = lowland(c.x);
-  float dy = p.y - terrainHeight(p.xz, c, lod(t), aboveDunes, slope, wallSlope, cliffFront, cover.x);
+  float octaves = lod(t);
+  float dy = p.y - terrainHeight(p.xz, c, octaves, aboveDunes, slope, wallSlope, cliffFront, cover.x, hill);
+  // Loin au-dessus des bancs de roche, leur hauteur ne compte pas
+  if (dy < max(0.5 * DUNE_MAX_HEIGHT, 0.05 * t)) dy -= ledgeHeight(p.xz, c.x, octaves, hill);
   // Devant une falaise, le champ de hauteur ignore la paroi qui se dresse un peu plus loin : la distance est bornée
   // par l'écart à son pied et au-dessus de son sommet, sans descendre sous l'écart vertical rapporté à sa pente.
   // Ni sous un pixel : seul le vrai relief déclenche l'impact

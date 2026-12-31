@@ -20,7 +20,13 @@ uniform vec2 uAhead;
 uniform float uRelative;
 
 float ground(vec2 x) {
-  return terrain(x, GROUND_OCTAVES);
+  vec3 c = climate(x);
+  vec2 slope;
+  float wallSlope, duneCover;
+  vec3 cliffFront;
+  Hill hill;
+  float h = terrainHeight(x, c, GROUND_OCTAVES, -1e9, slope, wallSlope, cliffFront, duneCover, hill);
+  return h + ledgeHeight(x, c.x, GROUND_OCTAVES, hill);
 }
 
 // Relief entre la caméra et le soleil, sondé vers le soleil par pas croissants, le premier à la hauteur de la caméra

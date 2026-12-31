@@ -1,8 +1,5 @@
 // ---------- Matériaux et éclairage ----------
 
-// Épaisseur moyenne des strates de roche (m), et combinaison des axes y et z de la première octave de la roche qui la donne
-const float STRATA_THICKNESS = 14.0;
-const vec2 STRATA_AXES = vec2(8.0, 2.0);
 // Écart minimal des points qui donnent la normale du sol, relatif à l'altitude : plus de mille fois l'arrondi des float32
 const float GROUND_PRECISION = 1.5e-4;
 
@@ -16,12 +13,18 @@ struct Surface {
   // Altitude au niveau de détail du pixel, et celle des seules formes de 375 m et plus
   float height;
   float broadHeight;
+  // Altitude des vallées et croupes seules (deux octaves), là où il peut y avoir de la neige
+  float valleyHeight;
   // Part de paroi, creusée en 3D (0 à 1)
   float wall;
   // Part du soleil que laissent passer les pierres, dont le relief n'existe que dans l'ombrage
   float sunlit;
   // Part couverte d'un film d'eau, qui reflète le ciel
   float gloss;
+  // Formes du versant, en montagne
+  Hill hill;
+  // Part couverte de neige
+  float snow;
 };
 
 // Normale et altitude du sol sur trois points à l'échelle d'un pixel : dans un erg, hors des parois, elles remplacent les
@@ -44,29 +47,45 @@ Surface surfaceAt(vec3 p, Fields fields, vec3 c, float t) {
   float tn = max(t, GROUND_PRECISION * abs(p.y) / pixelAngle);
   float coarseOctaves = max(octaves - 3.0, 1.0);
   float e = max(t * lodPixelAngle * 8.0, 0.5);
+  // Altitudes des grandes formes : en p et en deux points voisins, puis avec moins de détail (broadHeight, valleyHeight).
+  // Enfin, avec tout le détail, les formes du versant. Un seul appel, en boucle : chaque copie ralentirait tout le shader
+  float heights[6];
   float wallSlope;
-  float hc = terrain(p.xz, c, coarseOctaves, wallSlope);
-  s.coarse = normalize(vec3(
-    hc - terrain(p.xz + vec2(e, 0.0), fields, coarseOctaves),
-    e,
-    hc - terrain(p.xz + vec2(0.0, e), fields, coarseOctaves)
-  ));
+  bool wall;
+  for (int i = 0; i < 6; i++) {
+    if (i == 4 && p.y < uSnow + SNOW_LINE_SHIFT - SNOW_REACH) continue;
+    if (i == 5 && !wall && c.x <= HILL_LEVEL[0]) break;
+    vec2 x = p.xz + e * vec2(i == 1, i == 2);
+    float detail = i < 3 ? coarseOctaves : i == 3 ? min(octaves, 4.0) : i == 4 ? 2.0 : octaves;
+    vec2 slope;
+    vec3 cliffFront;
+    float duneCover, largeSlope;
+    heights[i] = terrainHeight(x, climate(fieldsNear(fields, x)), detail, -1e9, slope, largeSlope, cliffFront, duneCover, s.hill);
+    if (i == 0) {
+      wallSlope = largeSlope;
+      wall = wallSlope > WALL_SLOPE[0];
+    }
+  }
+  float hc = heights[0];
+  s.coarse = normalize(vec3(hc - heights[1], e, hc - heights[2]));
+  s.broadHeight = heights[3];
+  s.valleyHeight = heights[4];
   // Hors des parois, sans détail 3D, l'altitude est la moyenne de celles qui donnent la normale
-  bool wall = wallSlope > WALL_SLOPE[0];
   float h;
   if (!wall && ergWeight(c.y) >= 1.0) {
     sandSurface(p.xz, tn, fields, min(octaves, lod(tn)), s.normal, h);
   } else {
     float meanDistance;
     s.normal = calcNormal(p, tn, fields, meanDistance);
-    h = wall ? terrain(p.xz, fields, octaves) : p.y - meanDistance;
+    h = p.y - meanDistance;
   }
+  if (wall) h = heights[5];
   s.cavity = clamp((h - hc) / e, -1.0, 1.0);
   s.height = h;
   s.wall = smoothstep(WALL_SLOPE[0], WALL_SLOPE[1], wallSlope);
   s.sunlit = 1.0;
   s.gloss = 0.0;
-  s.broadHeight = terrain(p.xz, fields, min(octaves, 4.0));
+  s.snow = 0.0;
   return s;
 }
 
@@ -340,9 +359,10 @@ struct Stones {
 // grosses. Chacune est un polyèdre convexe, minimum de huit plans d'orientations tirées au hasard : quatre flancs raides
 // et quatre facettes de dessus, dont le contour est un polygone irrégulier. Elle est mesurée dans le plan du versant de
 // normale `ground`, d'où une forme sans étirement quelle que soit la pente. Son ombre sur le sol est exacte pour un sol
-// plan, mais écourtée pour rester dans les cellules visitées. sun : direction du soleil dans le plan du versant
+// plan, mais écourtée pour rester dans les cellules visitées. chunky (0 à 1) : blocs d'éboulis, épais et de tailles plus
+// inégales, plutôt que galets et dalles. sun : direction du soleil dans le plan du versant
 // (unitaire), et tangente de sa hauteur au-dessus de ce plan
-void addStones(vec2 x, int octave, float density, vec3 ground, vec3 sun, float footprint, inout Stones stones) {
+void addStones(vec2 x, int octave, float density, float chunky, vec3 ground, vec3 sun, float footprint, inout Stones stones) {
   float cell = uScale / exp2(float(octave));
   float pixel = footprint / cell;
   if (density <= 0.0 || stones.cover > 0.99 || 2.0 * STONE_RADIUS[1] < 2.0 * pixel) return;
@@ -366,7 +386,7 @@ void addStones(vec2 x, int octave, float density, vec3 ground, vec3 sun, float f
     // La pierre rapetisse au bord des plaques au lieu d'y être tranchée
     float grow = smoothstep(0.0, 0.15, density - r.w);
     if (grow <= 0.0) continue;
-    float radius = grow * mix(STONE_RADIUS[0], STONE_RADIUS[1], r.z * r.z);
+    float radius = grow * mix(STONE_RADIUS[0], STONE_RADIUS[1], r.z * r.z * mix(1.0, r.z, chunky));
     float fade = smoothstep(2.0 * pixel, 4.0 * pixel, 2.0 * radius);
     vec2 d = f - vec2(corner) - r.xy;
     d += stretch * dot(d, down) * down;
@@ -379,9 +399,9 @@ void addStones(vec2 x, int octave, float density, vec3 ground, vec3 sun, float f
     vec4 steepness = 1.0 + 1.6 * b;
     vec4 gx = c * steepness, gy = s * steepness;
     vec4 top = radius * mix(vec4(0.5), vec4(0.8), a.wzyx) * steepness;
-    vec4 tilt = 0.1 + 0.6 * a * a.yzwx;
+    vec4 tilt = 0.1 + 0.15 * chunky + 0.6 * a * a.yzwx;
     vec4 hx = 0.707 * (c - s) * tilt, hy = 0.707 * (c + s) * tilt;
-    vec4 lid = radius * (0.3 + 0.35 * b.zwxy);
+    vec4 lid = radius * (0.3 + 0.35 * b.zwxy) * (1.0 + 0.6 * chunky);
     vec4 side = top - d.x * gx - d.y * gy;
     vec4 roof = lid - d.x * hx - d.y * hy;
     float sideMin = min(min(side.x, side.y), min(side.z, side.w));
@@ -541,16 +561,6 @@ vec3 rockMatter(vec3 p, vec3 normal, float stain, float footprint, float weight,
   return ROCK_GRAIN_RELIEF * weight * bumps;
 }
 
-// Position dans la pile des strates : plans parallèles inclinés d'environ 15°, espacés de STRATA_THICKNESS en moyenne.
-// Combinaison entière des axes de la première octave de la roche : elle reste attachée au sol loin de l'origine. Renvoie la
-// position dans la strate (dans [0, 1[) et son numéro ; shift, en strates, la déforme
-float strataPhase(vec3 p, float shift, out uint bed) {
-  float x = dot(STRATA_AXES, rockSpace(p, 0).yz) + shift;
-  float fl = floor(x);
-  bed = uint(int(fl)) + uvec2(STRATA_AXES).x * uRockCell[0].y + uvec2(STRATA_AXES).y * uRockCell[0].z;
-  return x - fl;
-}
-
 // Teinte relative des strates, dans [-1, 1] : un banc massif, souvent de la teinte de la roche, puis un paquet de lits
 // minces plus ou moins contrastés, tous d'épaisseurs tirées au hasard
 float strataTone(vec3 p, float shift, float footprint) {
@@ -569,6 +579,98 @@ float strataTone(vec3 p, float shift, float footprint) {
   float tone = 2.0 * hash(uvec2(bed, uint(int(lit) + 31))) - 1.0;
   float fade = smoothstep(2.0 * footprint, 4.0 * footprint, STRATA_THICKNESS * (1.0 - top) / count);
   return mix(massive, tone, fade * (0.3 + 0.7 * q.y));
+}
+
+// ---------- Versants ----------
+// Formes de 5 à 100 m des versants de montagne : ravines ramifiées, dans l'ombrage seulement, matière des bancs de roche
+// qui percent la pente (hillLedge), et leurs éboulis
+
+struct Hillside {
+  // Pente (3D) de ces formes
+  vec3 slope;
+  // Hauteur relative, d'environ -1 au fond des ravines à 1 sur les croupes
+  float relief;
+  // Part de roche en place, part d'éboulis
+  float ledge;
+  float scree;
+  // Part des fissures entre les blocs, sombres
+  float crack;
+};
+
+// Profondeur (m) des blocs d'un banc de roche, de 7 et 2,6 m
+float hillBlocks(vec3 p, float footprint) {
+  float a = rockFade(3, footprint), b = rockFade(4, footprint);
+  float depth = a > 0.0 ? a * ROCK_CARVE * ROCK_WAVELENGTHS[3] * rockBlocks(rockSpace(p, 3), uRockCell[3]) : 0.0;
+  return b > 0.0 ? depth + b * ROCK_CARVE * ROCK_WAVELENGTHS[4] * rockBlocks(rockSpace(p, 4) + 0.6 * depth, uRockCell[4]) : depth;
+}
+
+// p : point du sol, c : climat, variation : nuance de 375 m à 47 m. reliefFootprint : pixel (m) du relief
+Hillside hillside(vec3 p, vec3 c, Hill relief, float variation, float footprint, float reliefFootprint) {
+  Hillside hill = Hillside(vec3(0.0), 0.0, 0.0, 0.0, 0.0);
+  vec2 incline = relief.incline;
+  float slope = length(incline);
+  float rugged = smoothstep(HILL_LEVEL[0], HILL_LEVEL[1], c.x) * smoothstep(HILL_SLOPE[0], HILL_SLOPE[1], slope);
+  if (rugged <= 0.0 || footprint > 40.0) return hill;
+
+  // Ravines : chaque échelle descend la pente laissée par les précédentes, et conflue donc dans leurs creux
+  vec2 q = p.xz / uScale;
+  mat2 jacobian = mat2(1.0 / uScale);
+  float wavelength = uScale;
+  vec2 down = incline;
+  vec2 carved = vec2(0.0);
+  float depth = RILL_DEPTH;
+  for (int i = 0; i <= RILL_LAST_OCTAVE; i++) {
+    if (i >= RILL_FIRST_OCTAVE) {
+      float fade = smoothstep(2.0 * footprint, 5.0 * footprint, 0.6 * wavelength);
+      if (fade <= 0.0) break;
+      vec2 across = RILL_FREQUENCY * normalize(vec2(-down.y, down.x) + 1e-5);
+      vec3 n = gullyNoised(uOctFrac[i] + q, uOctCell[i], (jacobian * across) * wavelength, 1.0);
+      // Fond en V, croupes arrondies
+      float soft = sqrt(n.x * n.x + 0.015);
+      vec2 g = depth * wavelength * (n.x / soft) * (transpose(jacobian) * n.yz);
+      down += g;
+      carved += fade * g;
+      hill.relief += fade * (soft - 0.5) * depth / RILL_DEPTH;
+      depth *= RILL_GAIN;
+    }
+    q = 2.0 * (M2 * q);
+    jacobian = 2.0 * (M2 * jacobian);
+    wavelength *= 0.5;
+  }
+  float strength = rugged * mix(0.2, 1.0, smoothstep(-0.4, 0.3, variation));
+  hill.relief *= strength;
+  hill.slope = vec3(carved.x, 0.0, carved.y) * strength;
+
+  // Bancs de roche : ressaut fracturé, éboulis au pied
+  float phase, presence;
+  vec2 ramp, rate;
+  hillLedge(p.xz, c.x, relief, phase, ramp, presence, rate);
+  // De loin, ils ne feraient que des fils, comme des courbes de niveau
+  presence = smoothstep(0.0, 0.3, presence) * smoothstep(2.5 * footprint, 8.0 * footprint, LEDGE_HEIGHT);
+  if (presence > 0.0) {
+    // La terre et l'éboulis montent plus ou moins haut sur la face, que l'herbe entame par le dessus
+    float cover = vegetationNoise(p.xz, vec2(-27.4, 63.8), 8, 13, 0.8, footprint);
+    float face = (phase - ramp.x) / (ramp.y - ramp.x);
+    float buried = smoothstep(-0.12, 0.12, face - 0.05 - 1.6 * cover) * (1.0 - smoothstep(-0.12, 0.12, face - 1.1 - 1.6 * cover));
+    float edge = 0.02 + 0.07 * footprint;
+    hill.ledge = presence * buried * smoothstep(ramp.x - edge, ramp.x, phase) * (1.0 - smoothstep(ramp.y, ramp.y + edge, phase));
+    hill.scree = presence * (1.0 - hill.ledge) * smoothstep(0.0, 1.0, phase / ramp.x + cover) * (1.0 - smoothstep(ramp.x, ramp.y, phase));
+    if (hill.ledge > 0.0) {
+      // Au loin, pente de la face, que le relief n'a plus
+      vec2 rise = hill.ledge * LEDGE_SLOPE * (1.0 - ledgeRelief(2.0 * reliefFootprint)) * rate / max(length(rate), 1e-6);
+      hill.slope += vec3(rise.x, 0.0, rise.y);
+      // Pente des blocs dans le plan du versant
+      vec3 normal = normalize(vec3(-incline.x, 1.0, -incline.y));
+      vec3 side = normalize(vec3(1.0, incline.x, 0.0)), front = cross(side, normal);
+      float e = max(footprint, 0.1);
+      float block = hillBlocks(p, footprint);
+      vec2 tilt = (vec2(hillBlocks(p + e * side, footprint), hillBlocks(p + e * front, footprint)) - block) / e;
+      tilt = hill.ledge * clamp(tilt, -1.5, 1.5);
+      hill.slope -= tilt.x * side + tilt.y * front;
+      hill.crack = hill.ledge * smoothstep(0.4, 1.0, block / (ROCK_CARVE * ROCK_WAVELENGTHS[3]));
+    }
+  }
+  return hill;
 }
 
 // ---------- Végétation ----------
@@ -914,6 +1016,109 @@ Surf surf(vec2 x, float height, vec2 uphill, float cliffy, float footprint) {
   return s;
 }
 
+// ---------- Neige ----------
+
+// Direction où souffle le vent dominant, qui dépose la neige sur les versants qu'il abrite (unitaire)
+const vec2 SNOW_WIND = vec2(0.6, 0.8);
+
+struct Snow {
+  float cover;
+  vec3 color;
+  // Pente de sa surface, ajoutée à celle du relief
+  vec2 slope;
+};
+
+// Part de neige que gardent les cimes, là où elles font face au ciel
+const float SNOW_ON_TREES = 0.12;
+
+// Neige en p, d'après les seules formes du relief. Son épaisseur se compte en mètres d'altitude au-dessus de la limite des
+// neiges : elle augmente dans les creux et à l'abri du vent, diminue sur les croupes, au soleil et sur les pentes raides,
+// et un bruit de 94 m à 9 cm en ronge le bord. Il y a de la neige là où elle est positive : le bord est net à toute
+// échelle, et ce que le pixel ne montre plus de ce découpage devient une couverture partielle de même moyenne.
+// pebbles : part du sol couverte de pierres, qui percent la neige mince
+Snow snowCover(vec3 p, Surface s, vec3 c, float pebbles, float footprint, float depthFootprint) {
+  Snow snow = Snow(0.0, vec3(0.0), vec2(0.0));
+  float above = p.y - uSnow - SNOW_LINE_SHIFT - SNOW_DESERT_RISE * c.y;
+  if (above < -SNOW_REACH) return snow;
+  // Vallons et couloirs plus étroits que 750 m, puis vallées et croupes plus larges
+  float hollow = s.broadHeight - s.height;
+  // Dans un erg, seule compte l'altitude : ni creux ni versant abrité n'y retient la neige
+  float relieved = 1.0 - ergWeight(c.y);
+  hollow *= relieved;
+  // Le fond d'un trou garde au moins la neige de ses bords : sans le second terme, elle n'y formerait qu'un anneau. Les bosses
+  // en perdent sur les versants et les arêtes, non sur les sommets et plateaux doux, où l'altitude l'emporte
+  float ridge = mix(0.6, 4.0, smoothstep(0.03, 0.2, 1.0 - s.coarse.y)) * (1.0 - smoothstep(150.0, 600.0, above));
+  hollow = (hollow > 0.0 ? SNOW_HOLLOW : ridge) * hollow / (1.0 + abs(hollow) / 40.0) + max(hollow, 0.0);
+  float valley = s.valleyHeight - s.broadHeight;
+  valley = (valley > 0.0 ? 300.0 : 120.0) * valley / (500.0 + abs(valley));
+  float sunward = dot(s.coarse.xz, normalize(uSunDir.xz + 1e-4));
+  float depth = above + valley + hollow - relieved * (SNOW_SUN * sunward - SNOW_WIND_DRIFT * dot(s.coarse.xz, SNOW_WIND));
+  // Pente que la neige tient : plus raide dans les creux, et un peu plus en altitude. La normale fine ne fait qu'ôter de la
+  // neige : elle n'en pose pas en réseau sur les parois. De près, elle suit les cassures de la roche, que la neige comble
+  float bridged = (0.23 + 0.4 * s.wall) * (1.0 - smoothstep(0.7, 4.0, footprint));
+  float hold = SNOW_STEEPNESS * (min(s.coarse.y, s.normal.y + 0.12 + bridged) - 0.6 - 0.05 * s.cavity + min(above * 0.0002, 0.1)) + 0.5 * hollow;
+  depth = min(depth, hold);
+  if (depth < -SNOW_REACH) return snow;
+
+  // Sur les versants, une octave sur deux s'allonge dans la pente : la neige y descend en langues
+  float incline = smoothstep(0.03, 0.15, 1.0 - s.coarse.y);
+  vec2 contour = SNOW_TONGUES * normalize(vec2(-s.coarse.z, s.coarse.x) + 1e-5);
+  // La neige a une épaisseur : vu en rasant, son bord s'écrase moins que le sol
+  float edge = sqrt(footprint * depthFootprint);
+  float relief = 0.0, crust = 0.0, runs = 0.0, variance = 0.25;
+  // Pente de l'épaisseur, et pente des bosses de la neige, de même raideur à toute échelle
+  vec2 taper = vec2(0.0), bumps = vec2(0.0), wobble = vec2(0.0);
+  vec2 q = p.xz / uScale;
+  mat2 jacobian = mat2(1.0 / uScale);
+  float wavelength = uScale, amplitude = SNOW_FRAY;
+  for (int i = 0; i <= SNOW_LAST_OCTAVE; i++) {
+    if (i >= SNOW_FIRST_OCTAVE) {
+      float fade = smoothstep(1.5 * edge, 3.0 * edge, wavelength);
+      if (fade > 0.0) {
+        vec2 x = uOctFrac[i] + q + vec2(-37.4, 61.2) + 0.35 * wobble;
+        vec3 n = hybridNoised(x, uOctCell[i], 0.8);
+        bumps += fade * wavelength * (transpose(jacobian) * n.yz);
+        crust += fade * n.x;
+        float strength = (i & 1) == 1 ? incline * smoothstep(3.0 * edge, 6.0 * edge, wavelength) : 0.0;
+        if (strength > 0.0) {
+          // Langues par endroits, d'espacement inégal et aux bords ondulés, sans quoi elles feraient un peigne
+          float present = strength * smoothstep(-0.2, 0.7, n.x + wobble.x);
+          vec3 tongue = gullyNoised(x, uOctCell[i] + 7919u, (0.8 + 0.8 * wobble.x) * wavelength * (jacobian * contour), 0.0);
+          n = (1.0 - 0.4 * strength) * n + present * tongue;
+          runs += fade * present * tongue.x;
+          bumps += 0.15 * fade * present * wavelength * (transpose(jacobian) * tongue.yz);
+        }
+        wobble = vec2(n.x, wobble.x);
+        relief += fade * amplitude * n.x;
+        taper += fade * amplitude * (transpose(jacobian) * n.yz);
+      }
+      variance += (1.0 - fade * fade) * 0.12 * amplitude * amplitude;
+      amplitude *= SNOW_FRAY_GAIN;
+      // Dans une pente, l'altitude varie plus vite : il faut un bruit fin plus ample pour ronger autant le bord
+      if (i == 8) amplitude *= 1.0 + 0.7 * incline;
+    }
+    q = 2.0 * (M2 * q);
+    jacobian = 2.0 * (M2 * jacobian);
+    wavelength *= 0.5;
+  }
+  float width = 1.7 * sqrt(variance);
+  float thickness = depth + relief - SNOW_PEBBLES * pebbles;
+  snow.cover = smoothstep(-width, width, thickness);
+  if (snow.cover <= 0.0) return snow;
+  // Névé gris et sale près du bord, neige fraîche au-dessus, où les plaques croûtées par le vent sont
+  // un peu plus mates, et que rayent les coulées
+  float fresh = smoothstep(0.0, 300.0, depth + relief);
+  vec3 firn = mix(vec3(0.36, 0.35, 0.33), vec3(0.62, 0.625, 0.62), smoothstep(-width, 45.0, thickness));
+  snow.color = mix(firn, vec3(0.85, 0.88, 0.92) * (1.0 + 0.05 * crust + 0.05 * runs), fresh);
+  // Bosses et creux du vent, sastrugi à plat, et bourrelet arrondi au bord
+  snow.slope = SNOW_BUMPS * bumps + smoothstep(0.75, 0.9, s.coarse.y) * sastrugi(p.xz, depthFootprint);
+  // Les faces au vent, décapées, sont plus claires que celles où la poudre se dépose : le relief se lit même à l'ombre
+  snow.color *= 1.0 + clamp(0.8 * dot(snow.slope, SNOW_WIND), -0.12, 0.12);
+  vec2 rim = SNOW_RIM / SNOW_RIM_WIDTH * exp(-max(thickness, 0.0) / SNOW_RIM_WIDTH) * taper;
+  snow.slope += rim / (1.0 + length(rim));
+  return snow;
+}
+
 // detailed : plantes, brins, pierres et écume un à un tout près ; sinon (reflets) les plantes gardent leur teinte moyenne et le
 // reste est omis, ce qui allège tout le shader
 vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
@@ -957,9 +1162,14 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
   Plants plants = Plants(0.0, vec3(0.0), vec3(0.0), 0.0, 1.0);
   // Sous une couche de sable complète, ni roche ni végétation ne se voient
   bool buried = erg >= 1.0 && dunes >= 1.0;
-  float steepVariation = (buried || steep <= 0.0) && p.y + 400.0 < uSnow ? 0.0 : rockVariation(p);
+  float steepVariation = buried || steep <= 0.0 ? 0.0 : rockVariation(p);
   vec3 col = vec3(0.0);
   vec3 micro = vec3(0.0);
+  Hillside hill = Hillside(vec3(0.0), 0.0, 0.0, 0.0, 0.0);
+  // Part couverte de pierres, qui percent la neige mince
+  float pebbles = 0.0;
+  // Part du pixel que couvrent les arbres seuls, et lumière qu'ils laissent au sol : ils dépassent de la neige
+  float treeCover = 0.0, treeGround = 1.0;
   if (!buried) {
     float variation = mix(flatVariation, steepVariation, steep);
     // Creux et bosses de 375 m et moins, à toute distance : positif dans les vallons, négatif sur les croupes
@@ -998,6 +1208,13 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
     float turf = vegetation;
     if (desert > 0.0) turf *= smoothstep(-0.15, 0.15, 0.4 - 1.6 * desert + patches + 0.3 * flatVariation + 0.4 * valley);
 
+    if (c.x > HILL_LEVEL[0] && s.wall < 1.0) {
+      hill = hillside(p, c, s.hill, flatVariation, plantFootprint, footprint * uDetail);
+      hill.slope *= 1.0 - s.wall;
+      // L'herbe ne laisse percer la roche que par endroits
+      turf *= 1.0 - max(hill.ledge, 0.7 * hill.scree * smoothstep(-0.2, 0.3, patches + 0.5 * flatVariation));
+    }
+
     if (turf < 1.0) {
       // Sous la terre d'une steppe, il n'en paraît que des pierres : sa teinte moyenne suffit
       bool exposed = vegetation < 1.0 || desert < 0.2;
@@ -1014,14 +1231,16 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
       // Strates sur les pentes raides, absentes par endroits, et cachées par les débris là où la paroi s'adoucit
       float bedding = steep * smoothstep(-0.25, 0.3, steepVariation) * (1.0 - smoothstep(0.6, 0.85, s.normal.y))
         * smoothstep(2.0 * footprint, 6.0 * footprint, STRATA_THICKNESS);
+      // Sur un banc, les lits se voient sur toute la face
+      bedding = max(bedding, 0.8 * hill.ledge * smoothstep(2.0 * footprint, 6.0 * footprint, STRATA_THICKNESS));
       if (bedding > 0.0) {
         float bed = bedding * strataTone(p, 0.35 * steepVariation + 0.25 * stain, footprint);
         col *= 1.0 + bed * vec3(0.32, 0.27, 0.2);
       }
 
       // Roche nue des parois, matière comprise
-      float rocky = max(steep, s.wall);
-      if (rocky > 0.0) micro = rockMatter(p, s.normal, stain, sqrt(footprint * depthFootprint), rocky, col);
+      float rocky = max(max(steep, s.wall), hill.ledge);
+      if (rocky > 0.0) micro = rockMatter(p, normalize(s.normal - hill.ledge * hill.slope), stain, sqrt(footprint * depthFootprint), rocky, col);
 
       // Lichens : taches gris-vert sur la roche tempérée, sous la limite de la végétation
       float lichen = (1.0 - desert) * (1.0 - smoothstep(uVegetation, uVegetation + 800.0, p.y));
@@ -1050,7 +1269,7 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
         slide = slideFade * incline * avalancheStreaks(p.xz, STONE_SLIDE_OCTAVE, normalize(s.coarse.xz + 1e-5), across).x;
       }
       // Vers les parois et sous l'herbe, les pierres rapetissent et disparaissent, sans devenir transparentes
-      float density = 0.1 - 1.8 * steep - s.wall - 1.5 * turf * turf + 0.6 * incline + 0.25 * valley + 1.4 * slide + clods
+      float density = 0.1 - 1.8 * steep - s.wall - 1.5 * turf * turf + 0.6 * incline + 0.25 * valley + 1.4 * slide + clods + 0.6 * hill.scree - 1.5 * hill.ledge
         + 0.25 * strand + 0.75 * rubble
         // Ni sur une face raide du détail, où elles s'étireraient en dents
         - 2.5 * (1.0 - smoothstep(0.5, 0.72, s.normal.y));
@@ -1059,11 +1278,12 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
       float sunHeight = dot(uSunDir, s.coarse);
       vec2 sunPlane = uSunDir.xz - s.coarse.xz * (uSunDir.y + sunHeight) / (1.0 + s.coarse.y);
       vec3 sun = vec3(normalize(sunPlane + 1e-5), max(sunHeight, 0.0) / max(length(sunPlane), 1e-3));
+      float chunky = smoothstep(HILL_LEVEL[0], HILL_LEVEL[1], c.x);
       for (int i = 0; detailed && i < STONE_DENSITY.length(); i++) {
         float local = i < 3 ? 0.5 * rubble - 0.4 * strand - 0.35 * vegetation * smoothstep(0.0, 0.2, desert) : 0.0;
-        addStones(p.xz, STONE_OCTAVE + i, min(density + STONE_DENSITY[i] + local, 1.0), s.coarse, sun, plantFootprint, stones);
+        addStones(p.xz, STONE_OCTAVE + i, min(density + STONE_DENSITY[i] + local, 1.0), chunky, s.coarse, sun, plantFootprint, stones);
       }
-      bare *= 1.0 - s.wall;
+      bare *= (1.0 - s.wall) * (1.0 - hill.ledge);
       // Sol clair des steppes : terre pâle et croûtes blanchies par plaques, que les pierres percent
       if (desert > 0.0) {
         vec3 soil = mix(vec3(0.27, 0.19, 0.11), vec3(0.43, 0.33, 0.2), smoothstep(-0.7, 0.8, 0.8 * patches + 0.4 * flatVariation - 0.5 * valley + 0.06 * ground.x));
@@ -1081,8 +1301,19 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
       g -= s.coarse.xz * rise / (1.0 + s.coarse.y);
       micro = (1.0 - stones.cover) * micro + vec3(g.x, -rise, g.y);
       s.sunlit = mix(1.0, stones.sunlit, sideways);
+      pebbles = stones.cover;
       // Celles qui restent dépassent de l'herbe
       turf *= 1.0 - stones.cover;
+    }
+
+    // Fissures des bancs de roche
+    col *= 1.0 - 0.25 * hill.crack;
+    // Croûte sombre du désert en plaques, entre des coulées de terre plus claire
+    float crust = desert * bare * smoothstep(HILL_LEVEL[0], HILL_LEVEL[1], c.x) * (1.0 - vegetation)
+      * (1.0 - smoothstep(2.0, 12.0, depthFootprint));
+    if (crust > 0.0) {
+      float varnish = vegetationNoise(p.xz, vec2(58.2, -17.4), 6, 11, 0.85, depthFootprint) - 0.35 * hill.relief - 0.7 * flatVariation - 0.1;
+      col *= mix(vec3(1.0), mix(vec3(1.07, 1.08, 1.09), vec3(0.8, 0.77, 0.78), smoothstep(-0.1, 0.3, varnish)), crust);
     }
 
     if (vegetation > 0.0) {
@@ -1140,6 +1371,10 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
       // boucle plutôt que des appels successifs : dupliqué, le code ralentirait tout le shader
       float densities[PLANT_OCTAVES.length()] = float[](trees, vegetation * forest * mix(0.6, 1.0, inland), bushes, 0.6 * tufts, tufts);
       for (int layer = 0; layer < densities.length(); layer++) {
+        if (layer == 2) {
+          treeCover = plants.cover;
+          treeGround = plants.ground;
+        }
         if (densities[layer] <= 0.0 || plants.cover > 0.98) continue;
         Species species = Species(vec2(0.25, 0.5), mix(1.2, 1.9, conifers), 0.9, 0.25 * leaf, leaf, 0.0);
         if (layer == 2) species = Species(vec2(0.14, 0.45), 0.85, 0.6, 0.35 * shrub, shrub, 0.0);
@@ -1149,6 +1384,11 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
       }
     }
   }
+
+
+  // Versants : creux plus sombres que les croupes, sous l'herbe comprise
+  col *= 1.0 + 0.5 * hill.relief;
+  micro += hill.slope;
 
   // Plages des côtes marines (pas des lacs), de largeur variable, plaines arides, et ergs. L'herbe y avance en langues et
   // en touffes, à bord net
@@ -1236,7 +1476,7 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
       float scatter = 0.08 + 0.5 * lap + 0.3 * wave + 0.45 * exp(-6.0 * abs(line)) - 0.3 * erg;
       Stones shells = Stones(0.0, vec2(0.0), 1.0, 1.0);
       vec3 sun = vec3(normalize(uSunDir.xz + 1e-5), uSunDir.y / max(length(uSunDir.xz), 1e-3));
-      for (int i = 0; detailed && i < 3; i++) addStones(p.xz, BEACH_STONE_OCTAVE + i, scatter, s.coarse, sun, sqrt(footprint * depthFootprint), shells);
+      for (int i = 0; detailed && i < 3; i++) addStones(p.xz, BEACH_STONE_OCTAVE + i, scatter, 0.0, s.coarse, sun, sqrt(footprint * depthFootprint), shells);
       if (shells.cover > 0.0 || shells.sunlit < 1.0) {
         col = mix(col, mix(vec3(0.3, 0.27, 0.23), vec3(0.7, 0.66, 0.58), smoothstep(0.9, 1.15, shells.tint)), 0.8 * beach * shells.cover);
         col *= mix(1.0, shells.tint, 0.7 * beach);
@@ -1260,34 +1500,26 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
     s.gloss = max(s.gloss, lapping * (1.0 - smoothstep(0.1, 0.3, 1.0 - s.coarse.y)));
   }
 
-  // Neige : la limite monte sur les versants au soleil et en climat aride ; elle tient dans les creux et
-  // sur les pentes douces, moins sur les bosses ventées
-  vec2 slopeDir = s.coarse.xz;
-  float sunward = dot(slopeDir, normalize(uSunDir.xz + vec2(1e-4))) / max(length(slopeDir), 0.05)
-    * smoothstep(0.05, 0.3, length(slopeDir));
-  float snowLine = uSnow + 120.0 * sunward + 400.0 * desert;
-  // Bords nets, découpés par un bruit 3D : sur ces champs lisses (normale des grandes formes, bruit 2D étiré sur les
-  // pentes), une transition large mêlait neige et roche en traînées grises floues. La normale fine ne fait qu'ôter de
-  // la neige (affleurements) : elle n'en pose pas en réseau sur les parois. Hors des pentes raides, le bruit ne fait
-  // que descendre la limite (névés) : au-dessus, il trouait replats et pentes douces de taches sans rapport au relief
-  float snow = 0.0;
-  if (p.y + 250.0 * abs(steepVariation) + 80.0 > snowLine) {
-    float breakup = rockStain(p + vec3(57.3, 0.0, -31.9), footprint);
-    float hold = min(s.coarse.y, s.normal.y + 0.12) - 0.05 * s.cavity + min((p.y - snowLine) * 0.0002, 0.1) + 0.1 * breakup;
-    float jitter = 250.0 * steepVariation + 60.0 * breakup;
-    snow = smoothstep(snowLine - 15.0, snowLine + 15.0, p.y + mix(max(jitter, 0.0), jitter, steep)) * smoothstep(0.6, 0.63, hold);
+  Snow snow = snowCover(p, s, c, pebbles, footprint, depthFootprint);
+  if (snow.cover > 0.0) {
+    micro = mix(micro, vec3(snow.slope.x, 0.0, snow.slope.y), snow.cover);
+    s.sunlit = mix(s.sunlit, 1.0, snow.cover);
+    col = mix(col, snow.color, snow.cover);
+    s.snow = snow.cover;
   }
-  // Sastrugi sur la neige peu pentue
-  if (snow > 0.0) {
-    vec2 crests = smoothstep(0.75, 0.9, s.coarse.y) * sastrugi(p.xz, depthFootprint);
-    micro = mix(micro, vec3(crests.x, 0.0, crests.y), snow);
-    s.sunlit = mix(s.sunlit, 1.0, snow);
-  }
-  s.normal = normalize(s.normal - micro);
-  col = mix(col, vec3(0.85, 0.88, 0.92), snow);
+  // La neige comble une partie des cassures des parois
+  s.normal = normalize(mix(s.normal, s.coarse, 0.5 * s.wall * snow.cover) - micro);
   // Plantes, par-dessus le sol, et leur ombre
   if (plants.cover > 0.0 || plants.ground < 1.0) {
-    above *= 1.0 - smoothstep(0.3, 0.6, snow);
+    // La neige enfouit herbes et buissons ; elle poudre le dessus des arbres. plants.color et plants.normal sont déjà
+    // pondérés par la part couverte
+    float covered = smoothstep(0.3, 0.6, snow.cover);
+    above *= mix(1.0, treeCover / max(plants.cover, 1e-3), covered);
+    plants.ground = mix(plants.ground, treeGround, covered);
+    float facing = smoothstep(0.2, 0.9, plants.normal.y / max(plants.cover, 1e-3));
+    plants.color = mix(plants.color, snow.color * plants.cover, SNOW_ON_TREES * covered * facing);
+    // L'éclat rasant ne vient que du sol
+    s.snow *= 1.0 - above * plants.cover;
     float bare = 1.0 - above * plants.cover;
     col = bare * col + above * plants.color;
     s.normal = normalize(bare * s.normal + above * plants.normal);
@@ -1314,8 +1546,16 @@ vec3 shadeTerrain(vec3 p, float t, int shadowSteps, bool detailed) {
   vec3 slopes = sunCol * SUN_IRRADIANCE * 0.8;
   vec3 bounce = (ground * clamp(0.5 - 0.5 * n.y, 0.0, 1.0) + slopes * max(dot(n, antiSun), 0.0)) * 0.15 * occlusion;
   vec3 light = albedo * (sunCol * SUN_IRRADIANCE * dif * shadow + skyLight + bounce);
+  vec3 rd = normalize(vec3(p.x, p.y - uCamY, p.z));
+  if (s.snow > 0.0 && dif * shadow > 0.0) {
+    // Éclat rasant de la neige tassée, vers le soleil
+    float nh = max(dot(n, normalize(uSunDir - rd)), 0.0);
+    float cosView = max(dot(-rd, n), 0.05);
+    float lobe = SNOW_GLOSS / (3.14159 * pow(nh * nh * (SNOW_GLOSS - 1.0) + 1.0, 2.0));
+    float sheen = lobe * (0.02 + 0.98 * pow(1.0 - max(dot(normalize(uSunDir - rd), uSunDir), 0.0), 5.0)) / (4.0 * max(cosView, 0.2));
+    light += s.snow * sunCol * SUN_IRRADIANCE * dif * shadow * sheen;
+  }
   if (s.gloss > 0.0) {
-    vec3 rd = normalize(vec3(p.x, p.y - uCamY, p.z));
     float fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(-rd, s.coarse), 0.0), 5.0);
     vec3 r = reflect(rd, s.coarse);
     light = mix(light, sky(normalize(vec3(r.x, abs(r.y) + 0.05, r.z)), 0.0), s.gloss * fresnel);
@@ -1344,7 +1584,7 @@ vec2 waveSlope(vec2 x, float footprint, float sea, out float variance) {
         for (int k = 0; k < 2; k++) {
           vec2 dir = normalize(SWELL_DIR + (k == 0 ? 0.12 : -0.45) * vec2(-SWELL_DIR.y, SWELL_DIR.x));
           vec2 across = 6.2831853 * SWELL_PER_CELL * wavelength * (jacobian * dir);
-          vec3 n = gullyNoised(uOctFrac[i] + q + vec2(5.7, 11.3) * float(k + 1), uOctCell[i] + uint(k) * 977u, across);
+          vec3 n = gullyNoised(uOctFrac[i] + q + vec2(5.7, 11.3) * float(k + 1), uOctCell[i] + uint(k) * 977u, across, 0.0);
           // Par groupes : la houle s'efface puis reprend
           slope += fade * groups * rms / (6.2831853 * SWELL_PER_CELL) * 1.4 * wavelength * (transpose(jacobian) * n.yz);
         }
@@ -1466,7 +1706,7 @@ vec3 shadeWater(vec3 p, vec3 rd, float t, WaterSurface water, vec3 reflection) {
     vec3 sun = vec3(normalize(uSunDir.xz + 1e-5), uSunDir.y / max(length(uSunDir.xz), 1e-3));
     float silt = vegetationNoise(p.xz, vec2(33.8, -12.6), 8, 13, 0.75, depthFootprint);
     for (int i = cliffy > 0.0 ? 0 : 3; i < STONE_DENSITY.length(); i++) {
-      addStones(p.xz, STONE_OCTAVE + i, min(0.4 + silt + (i < 3 ? 0.9 : 0.45) * cliffy - mix(0.7, 0.3, cliffy) * depth + STONE_DENSITY[i], 1.0), vec3(0.0, 1.0, 0.0), sun,
+      addStones(p.xz, STONE_OCTAVE + i, min(0.4 + silt + (i < 3 ? 0.9 : 0.45) * cliffy - mix(0.7, 0.3, cliffy) * depth + STONE_DENSITY[i], 1.0), 0.0, vec3(0.0, 1.0, 0.0), sun,
         sqrt(footprint * depthFootprint), stones);
     }
     emerged = stones.cover * (1.0 - smoothstep(0.08, 0.2 + 0.7 * cliffy, depth + 0.15 * silt));

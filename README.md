@@ -64,13 +64,14 @@ Chaque push sur `main` est testé, construit et publié sur la branche `gh-pages
     dunes isolées.
 13. **Champ de hauteur + creusement 3D** : sur les parois verticales, un champ de hauteur ne ferait que s'étirer ;
     on soustrait un bruit 3D, et le terrain devient une fonction de distance hybride (`surfaceDistance`).
+    Hors des parois, les **strates dures percent les versants en bancs** discontinus de quelques mètres (`hillLedge`).
 14. **Bornes de Lipschitz** : la distance est divisée par la pente maximale du bruit, pour que les rayons ne
     traversent pas la surface.
 
 ### Raymarching (`raymarch.glsl`)
 
 15. **Raymarching d'un champ de hauteur / d'une SDF**, pas proportionnel à l'écart vertical (`uStep`).
-16. **Sur-relaxation** (ω = 1,6) avec repli si deux sphères de sécurité ne se recouvrent plus (Keinert et al.).
+16. **Sur-relaxation** (ω = 1,4) avec repli si deux sphères de sécurité ne se recouvrent plus (Keinert et al.).
 17. **Affinage de l'impact par dichotomie** (6 itérations).
 18. **Saut initial** jusqu'à l'altitude maximale du relief (`uMaxH`), et sortie anticipée quand le rayon remonte
     au-dessus.
@@ -96,8 +97,12 @@ Chaque push sur `main` est testé, construit et publié sur la branche `gh-pages
     matériaux (neige, herbe, roche).
 26. **Cavité** obtenue par différence entre deux LOD : creux et bosses pilotent l'occlusion, la neige et la
     végétation.
-27. **Texturage procédural** : strates de roche inclinées, lichens,
-    pierres d'éboulis (polyèdres sur sept échelles tournées, en plaques et en coulées), neige dépendant de l'exposition.
+27. **Texturage procédural** : strates de roche inclinées, lichens, ravines
+    ramifiées qui suivent la pente laissée par les plus grandes, pierres d'éboulis (polyèdres sur sept échelles
+    tournées, en plaques et en coulées).
+    **Neige** (`snowCover`) : une épaisseur, en mètres d'altitude au-dessus de la limite, accrue dans les couloirs et à
+    l'abri du vent, réduite sur les croupes et au soleil ; un bruit et les pierres en rongent le bord, et ce qui est
+    plus fin qu'un pixel devient une couverture partielle.
 28. **Micro-relief en normal perturbation seulement** : rides de sable, sastrugi et éboulis inclinent la
     normale sans toucher à la géométrie.
     **Végétation dans l'ombrage seul** : arbres, buissons et touffes sont des ellipsoïdes déchiquetés semés par cellules

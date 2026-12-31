@@ -35,8 +35,9 @@ float rayGrazesLevel(vec3 ro, vec3 rd, float y) {
 
 // ---------- Raymarching ----------
 
-// Sur-relaxation des pas de march() : on avance de OMEGA fois la distance sûre, avec repli si on a trop avancé
-const float OMEGA = 1.6;
+// Sur-relaxation des pas de march() : on avance de OMEGA fois la distance sûre, avec repli si on a trop avancé.
+// Au-delà, les pas à refaire coûtent plus que l'avance gagnée
+const float OMEGA = 1.4;
 
 // Pas relatif à l'écart vertical : là où les pentes sont bornées par maxSlope, un rayon de direction dir (vers le haut :
 // dir.y > 0) ne peut toucher le sol avant 1 / (maxSlope * |dir.xz| - dir.y) fois cet écart. Les rares pentes plus fortes
@@ -53,7 +54,7 @@ float duneStride(vec3 dir) {
 }
 
 // De même ailleurs, hors des parois. Avec une pente de 1,2, des arêtes enneigées seraient traversées
-const float LAND_MAX_SLOPE = 1.5;
+const float LAND_MAX_SLOPE = 1.3;
 const float LAND_STRIDE_MAX = 1.0;
 // Sur une paroi, surfaceDistance() donne déjà une vraie distance, valable dans toutes les directions
 const float WALL_STRIDE = 0.85;
@@ -182,6 +183,9 @@ float march(vec3 ro, vec3 rd, float tmin, float tmax, float tOffset, float lodSc
 // est celui du pixel (pas d'acné), plus loin les octaves fines et le creusement s'effacent d'eux-mêmes
 const int SHADOW_STEPS = 56;
 const float SHADOW_LOD = 4.0;
+// Hors des plaines, les pas s'allongent d'autant à quelques centaines de mètres du départ. Leur nombre maximal ne baisse pas :
+// un rayon qui l'épuise avant de trouver l'obstacle laisserait une tache de soleil en pleine ombre
+const float SHADOW_PACE = 1.4;
 float softShadow(vec3 ro, vec3 rd, float tOffset, int maxSteps, Fields fields) {
   if (maxSteps == 0) return 1.0;
   float res = 1.0;
@@ -195,7 +199,8 @@ float softShadow(vec3 ro, vec3 rd, float tOffset, int maxSteps, Fields fields) {
     float h = surfaceDistance(p, tOffset + SHADOW_LOD * t, fields, cover);
     res = min(res, 22.0 * h / t);
     if (res < 0.001) break;
-    t += clamp(h * mix(0.8, duneStride(rd), cover.x), 0.3 + t * 0.03, 400.0 + t * 0.1);
+    float pace = mix(SHADOW_PACE, 1.0, cover.z);
+    t += clamp(h * mix(0.8 * mix(1.0, pace, smoothstep(30.0, 300.0, t)), duneStride(rd), cover.x), 0.3 + t * 0.03, 400.0 + t * 0.1);
   }
   return smoothstep(0.0, 1.0, clamp(res, 0.0, 1.0));
 }
@@ -205,8 +210,14 @@ float softShadow(vec3 ro, vec3 rd, float tOffset, int maxSteps, Fields fields) {
 vec3 calcNormal(vec3 p, float t, Fields fields, out float meanDistance) {
   const vec2 k = vec2(1.0, -1.0);
   float e = max(t * pixelAngle, 0.001);
-  vec4 d = vec4(surfaceDistance(p + k.xyy * e, t, fields), surfaceDistance(p + k.yyx * e, t, fields),
-    surfaceDistance(p + k.yxy * e, t, fields), surfaceDistance(p + k.xxx * e, t, fields));
-  meanDistance = 0.25 * (d.x + d.y + d.z + d.w);
-  return normalize(k.xyy * d.x + k.yyx * d.y + k.yxy * d.z + k.xxx * d.w);
+  // Un seul appel, en boucle : quatre copies de surfaceDistance() ralentiraient tout le shader
+  vec3 normal = vec3(0.0);
+  meanDistance = 0.0;
+  for (int i = 0; i < 4; i++) {
+    vec3 corner = i == 0 ? k.xyy : i == 1 ? k.yyx : i == 2 ? k.yxy : k.xxx;
+    float d = surfaceDistance(p + corner * e, t, fields);
+    meanDistance += 0.25 * d;
+    normal += corner * d;
+  }
+  return normalize(normal);
 }

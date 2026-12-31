@@ -2,6 +2,9 @@
 // Un champ de hauteur ne peut que s'étirer sur les parois verticales : leur détail fin et la couleur de la roche
 // viennent d'un bruit 3D, dont chaque octave a sa propre orientation (voir src/terrain/origins.ts).
 
+// Épaisseur moyenne des strates de roche (m), et combinaison des axes y et z de la première octave de la roche qui la donne
+const float STRATA_THICKNESS = 14.0;
+const vec2 STRATA_AXES = vec2(8.0, 2.0);
 // Poids de chaque octave dans la teinte de la roche
 const float ROCK_STAIN_WEIGHTS[ROCK_OCTAVES] = float[ROCK_OCTAVES](0.32, 0.22, 0.17, 0.13, 0.1, 0.06);
 // Le creusement n'utilise que les octaves de 18 m et moins : les plus grandes perceraient les arêtes fines
@@ -72,6 +75,16 @@ float rockBlocks(vec3 x, uvec3 cell) {
   vec2 across = joint(y - b - JOINT_JITTER * randomByte(h, 2).zw);
   vec2 rows = mix(face.xy, face.zw, across);
   return mix(rows.x, rows.y, joint(vec2(x.x - a - JOINT_JITTER * randomByte(s, 3).y)).x);
+}
+
+// Position dans la pile des strates : plans parallèles inclinés d'environ 15°, espacés de STRATA_THICKNESS en moyenne.
+// Combinaison entière des axes de la première octave de la roche : elle reste attachée au sol loin de l'origine. Renvoie la
+// position dans la strate (dans [0, 1[) et son numéro ; shift, en strates, la déforme
+float strataPhase(vec3 p, float shift, out uint bed) {
+  float x = dot(STRATA_AXES, rockSpace(p, 0).yz) + shift;
+  float fl = floor(x);
+  bed = uint(int(fl)) + uvec2(STRATA_AXES).x * uRockCell[0].y + uvec2(STRATA_AXES).y * uRockCell[0].z;
+  return x - fl;
 }
 
 // Profondeur (positive, m) dont la paroi est creusée : la surface ne fait que reculer, jamais avancer. e : distance de p

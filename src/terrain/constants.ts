@@ -55,8 +55,12 @@ export const CLIFF_JITTER_OCTAVES = [5, 7];
 
 /** Pentes entre lesquelles le versant érodé laisse place à la roche à nu. */
 export const STEEP_SLOPE = [0.25, 0.6];
-/** Amplitude des petites octaves sur la roche à nu, relative à leur amplitude normale. */
-export const ROCK_ROUGHNESS = 1.15;
+/**
+ * Amplitude des petites octaves sur la roche à nu, relative à leur amplitude normale, là où les formes de plus d'un
+ * kilomètre ont les pentes de CRAG_BASE : forte sur un relief doux, elle y plante des pitons isolés.
+ */
+export const ROCK_ROUGHNESS = [0.45, 1.15];
+export const CRAG_BASE = [0.15, 0.45];
 /** De même pour les octaves plus fines que GULLY_MIN_WAVELENGTH : versants presque lisses entre les éperons. */
 export const SLOPE_ROUGHNESS = 0.25;
 /**
@@ -120,6 +124,35 @@ export const WALL_LOCAL_SLOPE = [0.65, 1.1];
 export const SNOW_SMOOTH_WAVELENGTH = 60;
 export const SNOW_FLATTENING = 0.85;
 
+/**
+ * Neige : son épaisseur se compte en mètres d'altitude au-dessus de la limite des neiges (snowCover). En mètres :
+ * décalage moyen de la limite, sa montée en climat aride, plus grande descente de la neige sous la limite, ce que perd
+ * un versant vertical face au soleil, et ce que gagne un versant vertical à l'abri du vent.
+ */
+export const SNOW_LINE_SHIFT = -60;
+export const SNOW_DESERT_RISE = 400;
+export const SNOW_REACH = 450;
+export const SNOW_SUN = 260;
+export const SNOW_WIND_DRIFT = 160;
+/** Mètres gagnés par mètre de profondeur d'un petit creux. */
+export const SNOW_HOLLOW = 6;
+/** Mètres perdus quand la composante verticale de la normale passe de 1 à 0. */
+export const SNOW_STEEPNESS = 900;
+/** Bruit qui ronge le bord : octaves du relief (375 m à 9 cm), amplitude de la première (m), et gain. */
+export const SNOW_OCTAVES = [4, 16];
+export const SNOW_FRAY = 110;
+export const SNOW_FRAY_GAIN = 0.77;
+/** Langues de neige dans la pente : leur fréquence (radians par longueur d'onde). */
+export const SNOW_TONGUES = 10;
+/** Épaisseur de neige que percent les pierres. */
+export const SNOW_PEBBLES = 90;
+/** Pente des bosses de la neige, hauteur du bourrelet au bord (m), et épaisseur sur laquelle il s'arrondit. */
+export const SNOW_BUMPS = 0.035;
+export const SNOW_RIM = 0.4;
+export const SNOW_RIM_WIDTH = 10;
+/** Rugosité (au carré, GGX) de l'éclat rasant. */
+export const SNOW_GLOSS = 0.12;
+
 /** Longueurs d'onde (m) des octaves du bruit 3D de la roche (couleur et creusement des parois). */
 export const ROCK_WAVELENGTHS = [120, 48, 18, 7, 2.6, 1];
 
@@ -147,6 +180,32 @@ export const STONE_DENSITY = [-0.55, -0.2, 0.2, 0.4, 0.5, 0.55, 0.6];
 export const STONE_RADIUS = [0.15, 0.45];
 /** Octave du relief dont chaque cellule (23 m) porte une coulée de pierres ou de terre dans la pente. */
 export const STONE_SLIDE_OCTAVE = 8;
+
+// ---------- Versants ----------
+
+/**
+ * Formes de 5 à 100 m des versants : niveaux de relief et pentes entre lesquels elles apparaissent. Elles suivent la
+ * pente des formes plus larges que WALL_DETAIL_WAVELENGTH.
+ */
+export const HILL_LEVEL = [0.5, 0.62];
+export const HILL_SLOPE = [0.12, 0.4];
+/**
+ * Bancs de roche dure, dans le relief : hauteur maximale (m) du ressaut, et pente de sa face, ajoutée à celle du versant.
+ * Leur somme dépasse peu LAND_MAX_SLOPE (raymarch.glsl) : plus raide, la face serait traversée par les rayons.
+ */
+export const LEDGE_HEIGHT = 8;
+export const LEDGE_SLOPE = 0.85;
+/** Pentes de versant entre lesquelles les bancs apparaissent, un peu plus douces que celles des ravines. */
+export const LEDGE_HILL_SLOPE = [0.07, 0.33];
+/**
+ * Ravines, dans l'ombrage seulement : octaves du relief (190 à 12 m) de leurs cellules, fréquence (radians par longueur
+ * d'onde, deux ravines par tour) et profondeur relative à la longueur d'onde.
+ */
+export const RILL_OCTAVES = [5, 9];
+export const RILL_FREQUENCY = 5.5;
+export const RILL_DEPTH = 0.1;
+/** Profondeur relative de chaque échelle de ravines par rapport à la précédente. */
+export const RILL_GAIN = 0.75;
 
 // ---------- Végétation ----------
 
@@ -303,6 +362,10 @@ const GLSL_INTS: Record<string, number> = {
   WAVE_LAST_OCTAVE: WAVE_OCTAVES[1],
   GROUND_FIRST_OCTAVE: GROUND_OCTAVES[0],
   GROUND_LAST_OCTAVE: GROUND_OCTAVES[1],
+  RILL_FIRST_OCTAVE: RILL_OCTAVES[0],
+  RILL_LAST_OCTAVE: RILL_OCTAVES[1],
+  SNOW_FIRST_OCTAVE: SNOW_OCTAVES[0],
+  SNOW_LAST_OCTAVE: SNOW_OCTAVES[1],
   STONE_OCTAVE,
   STONE_SLIDE_OCTAVE,
   MAX_OCTAVES,
@@ -325,6 +388,7 @@ const GLSL_FLOATS: Record<string, number | readonly number[]> = {
   CLIFF_SETBACK,
   STEEP_SLOPE,
   ROCK_ROUGHNESS,
+  CRAG_BASE,
   SLOPE_ROUGHNESS,
   SLOPE_WEAR,
   MOUNTAIN_WEAR_LEVEL,
@@ -349,10 +413,33 @@ const GLSL_FLOATS: Record<string, number | readonly number[]> = {
   WALL_LOCAL_SLOPE,
   SNOW_SMOOTH_WAVELENGTH,
   SNOW_FLATTENING,
+  SNOW_LINE_SHIFT,
+  SNOW_DESERT_RISE,
+  SNOW_REACH,
+  SNOW_SUN,
+  SNOW_WIND_DRIFT,
+  SNOW_HOLLOW,
+  SNOW_STEEPNESS,
+  SNOW_FRAY,
+  SNOW_FRAY_GAIN,
+  SNOW_TONGUES,
+  SNOW_PEBBLES,
+  SNOW_BUMPS,
+  SNOW_RIM,
+  SNOW_RIM_WIDTH,
+  SNOW_GLOSS,
   ROCK_WAVELENGTHS,
   ROCK_GRAIN_SCALES,
   ROCK_GRAIN_RELIEF,
   GROUND_RELIEF,
+  HILL_LEVEL,
+  HILL_SLOPE,
+  LEDGE_HEIGHT,
+  LEDGE_HILL_SLOPE,
+  LEDGE_SLOPE,
+  RILL_FREQUENCY,
+  RILL_DEPTH,
+  RILL_GAIN,
   STONE_DENSITY,
   STONE_RADIUS,
   PLANT_OCTAVES,
