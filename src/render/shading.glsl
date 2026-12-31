@@ -20,6 +20,8 @@ struct Surface {
   float wall;
   // Part du soleil que laissent passer les pierres, dont le relief n'existe que dans l'ombrage
   float sunlit;
+  // Part couverte d'un film d'eau, qui reflète le ciel
+  float gloss;
 };
 
 // Normale et altitude du sol sur trois points à l'échelle d'un pixel : dans un erg, hors des parois, elles remplacent les
@@ -63,6 +65,7 @@ Surface surfaceAt(vec3 p, Fields fields, vec3 c, float t) {
   s.height = h;
   s.wall = smoothstep(WALL_SLOPE[0], WALL_SLOPE[1], wallSlope);
   s.sunlit = 1.0;
+  s.gloss = 0.0;
   s.broadHeight = terrain(p.xz, fields, min(octaves, 4.0));
   return s;
 }
@@ -178,6 +181,9 @@ vec3 sandRipples(vec2 x, float fade) {
 const vec3 ERG_BACK_COLOR = vec3(0.66, 0.31, 0.13);
 const vec3 ERG_LEE_COLOR = vec3(0.69, 0.335, 0.14);
 const vec3 REG_COLOR = vec3(0.35, 0.22, 0.12);
+// Grève des lacs : gravier et vase, en climat tempéré et aride
+const vec3 STRAND_COLOR = vec3(0.15, 0.135, 0.1);
+const vec3 STRAND_DRY_COLOR = vec3(0.3, 0.2, 0.125);
 
 // Bruit de phase (« phasor noise ») : chaque cellule de l'octave `octave` du relief porte un train d'ondes de phase, de
 // direction et de longueur tirées au hasard autour de celles du vent. La phase de leur somme est continue, sauf en des
@@ -301,21 +307,6 @@ vec3 ergDetail(vec2 x, vec3 normal, vec2 view, float footprint, float depthFootp
     detail += vec3(0.09 * streak.x, 0.02 * streakCell * streak.y * across);
   }
   return detail;
-}
-
-// Touffes d'herbe de 1,5 m à 40 cm : bosses arrondies sur un sol plus plat. Renvoie (hauteur relative, environ dans
-// [0, 1], pente)
-vec3 grassTufts(vec2 x, float depthFootprint) {
-  vec3 tufts = vec3(0.0);
-  for (int octave = 12; octave <= 14; octave++) {
-    float wavelength = uScale / exp2(float(octave));
-    float fade = smoothstep(2.0 * depthFootprint, 4.0 * depthFootprint, wavelength);
-    if (fade <= 0.0) break;
-    vec3 n = streakNoise(x, octave, vec2(8.3, -1.9), uvec2(1u));
-    float bump = max(n.x, 0.0);
-    tufts += fade * vec3(0.4 * bump * bump, 0.12 * wavelength * bump * n.yz);
-  }
-  return tufts;
 }
 
 // Sastrugi : crêtes de neige vives sculptées par le vent, allongées (3 m, et 70 cm plus discrètes), toutes dans la même direction.
@@ -580,7 +571,352 @@ float strataTone(vec3 p, float shift, float footprint) {
   return mix(massive, tone, fade * (0.3 + 0.7 * q.y));
 }
 
-vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
+// ---------- Végétation ----------
+// Arbres, buissons et touffes : un même semis par cellules, à plusieurs échelles, présent dans l'ombrage seulement. Chaque
+// plante est un ellipsoïde bosselé dressé sur le sol, que le rayon de vue puis celui du soleil coupent exactement : elle
+// a donc une hauteur apparente, cache celles de derrière, et porte ombre. Le climat ne règle que leur densité.
+
+// Une espèce : rayons extrêmes et hauteurs, relatifs à la cellule et au rayon
+struct Species {
+  vec2 radius;
+  // Demi-hauteur du feuillage relative à son rayon, et hauteur de son centre relative à cette demi-hauteur
+  float stature;
+  float raised;
+  // Teinte à l'ombre du pied et au sommet
+  vec3 foot;
+  vec3 crown;
+  // Part de brins plutôt que de feuillage en paquets
+  float blades;
+};
+
+// Plantes vues par un pixel. color, normal et sunlit sont pondérés par la part couverte (cover) ; ground est la part du
+// soleil qui atteint le sol
+struct Plants {
+  float cover;
+  vec3 color;
+  vec3 normal;
+  float sunlit;
+  float ground;
+};
+
+// Plante rencontrée : part du pixel, hauteur de l'impact, direction de l'impact depuis le centre, et hachage de la plante
+struct PlantHit {
+  float cover;
+  float height;
+  vec3 side;
+  float radius;
+  // 0 au bord de la silhouette, 1 en son milieu
+  float inside;
+  uint bits;
+};
+
+// Cherche la plante la plus haute que coupe un rayon montant du sol : q + m * h à la hauteur h (en cellules), à partir de
+// la hauteur `from`. La plante `self` est ignorée. Le rayon reste au-dessus de quelques rangées de cellules, parcourues
+// depuis le haut ; dans chacune, trois cellules contiennent presque toutes les plantes à sa portée. soft : largeur du bord
+PlantHit tracePlants(vec2 q, uvec2 cell, vec2 m, float from, uint self, Species species, float density, float soft) {
+  PlantHit hit = PlantHit(0.0, from, vec3(0.0, 0.0, 1.0), 1.0, 1.0, 0u);
+  float reach = species.radius.y;
+  float top = species.radius.y * species.stature * (1.0 + species.raised);
+  bool swap = abs(m.x) > abs(m.y);
+  vec2 low = q + m * from, high = q + m * top;
+  if (swap) {
+    low = low.yx;
+    high = high.yx;
+  }
+  float way = high.y > low.y ? -1.0 : 1.0;
+  float first = floor(high.y - way * reach), last = floor(low.y + way * reach);
+  int rows = min(int(abs(last - first)) + 1, 6);
+  float run = low.y - high.y;
+  for (int j = 0; j < rows; j++) {
+    float row = first + way * float(j);
+    // Les rangées suivantes ne contiennent que des plantes rencontrées plus bas
+    if (hit.cover > 0.0) {
+      float entry = row + (way > 0.0 ? -reach : 1.0 + reach);
+      if ((entry - high.y) * way > 0.0 && hit.height > mix(top, from, clamp((entry - high.y) / run, 0.0, 1.0))) break;
+    }
+    float across = floor(mix(high.x, low.x, abs(run) > 1e-4 ? clamp((row + 0.5 - high.y) / run, 0.0, 1.0) : 0.5));
+    for (int i = -1; i <= 1; i++) {
+      vec2 corner = vec2(across + float(i), row);
+      if (swap) corner = corner.yx;
+      uint bits = hashBits(cell + uvec2(ivec2(corner)));
+      vec4 r = randomBytes(bits);
+      // Au bord d'un massif, les plantes sont plus petites
+      float grow = density - r.w;
+      if (grow <= 0.0 || bits == self) continue;
+      float radius = min(0.6 + 5.0 * grow, 1.0) * mix(species.radius.x, species.radius.y, r.z);
+      float halfHeight = radius * species.stature * (0.8 + 0.2 * fract(13.0 * r.z));
+      float center = halfHeight * species.raised;
+      // Plus courte distance du centre au rayon, dans l'espace où l'ellipsoïde est une sphère de rayon 1
+      vec2 d = (q + m * center - corner - r.xy) / radius;
+      vec2 k = m * halfHeight / radius;
+      float a = 1.0 + dot(k, k);
+      float w = -dot(d, k) / a;
+      vec3 near = vec3(d + k * w, w);
+      float distance2 = dot(near, near);
+      if (distance2 >= 1.0) continue;
+      // Silhouette bosselée, propre à chaque plante
+      vec3 lobes = sin(vec3(4.3, 3.7, 5.1) * near.yzx + vec3(3.1, -4.7, 3.9) * near.zxy + 40.0 * r.xyz);
+      float size = 0.76 + 0.24 * (lobes.x + lobes.y * lobes.z);
+      size = min(size, 1.0);
+      float gap = size * size - distance2;
+      if (gap <= 0.0) continue;
+      float h = center + halfHeight * (w + sqrt(gap / a));
+      if (h <= hit.height) continue;
+      hit.height = h;
+      hit.cover = max(hit.cover, min(0.5 * gap * radius / soft, 1.0));
+      hit.side = vec3(d + k * (h - center) / halfHeight, (h - center) / halfHeight);
+      hit.radius = radius;
+      hit.inside = gap;
+      hit.bits = bits;
+    }
+  }
+  return hit;
+}
+
+// Horizontal d'un rayon par unité de hauteur au-dessus du sol de normale `ground`, borné : très rasant, il ne survole
+// que `reach` cellules avant de sortir des plantes, qui paraissent alors plus basses
+vec2 plantSlant(vec3 ray, vec3 ground, float top, float reach) {
+  vec2 m = ray.xz * ground.y / max(dot(ray, ground), 1e-3);
+  return m * min(1.0, reach / (top * length(m) + 1e-6));
+}
+
+// Une plante plus haute que l'œil serait coupée à l'horizon : tout près, le promeneur est toujours dans une clairière.
+// Renvoie la part des plantes de hauteur `height` qui y restent, au point du sol p relatif à l'œil
+float plantPresence(vec3 p, vec3 view, vec3 ground, float height) {
+  float distance = length(p);
+  float eyeHeight = max(-dot(view, ground), 0.0) * distance / ground.y;
+  return max(smoothstep(2.0, 3.6, eyeHeight / height), smoothstep(12.0, 30.0, distance / height));
+}
+
+// Ajoute à `plants`, derrière celles déjà vues, les plantes de l'espèce donnée, de l'octave `octave` du relief, ses
+// coordonnées multipliées par scale. density : part des cellules occupées. Sous quelques pixels, elles laissent place à
+// leur teinte moyenne, d'après la part de sol que leur silhouette cache à l'œil et au soleil. footprint : empreinte moyenne du
+// pixel sur le sol ; width : son empreinte en largeur, dont dépend le feuillage, qui fait face à l'œil ; eye : altitude du
+// sol relative à l'œil
+void addPlants(vec2 x, float layerOctave, uint scale, Species species, float density, vec3 ground, vec3 view,
+  float footprint, float width, float eye, bool detailed, inout Plants plants) {
+  int octave = int(layerOctave);
+  float cell = uScale / exp2(layerOctave) / float(scale);
+  float pixel = footprint / cell;
+  float top = species.radius.y * species.stature * (1.0 + species.raised);
+  density *= plantPresence(vec3(x.x, eye, x.y), view, ground, top * cell);
+  if (density <= 0.0) return;
+  vec2 toEye = plantSlant(-view, ground, top, PLANT_REACH[0]), toSun = plantSlant(uSunDir, ground, top, PLANT_REACH[1]);
+  // Moyenne
+  vec2 radii = species.radius;
+  float area = 2.0 * min(density, 1.0) * (dot(radii, radii) + radii.x * radii.y) / 3.0;
+  // Un ellipsoïde posé bas n'offre à la vue que sa moitié supérieure
+  float upright = 0.5 * species.stature * (1.0 + species.raised);
+  float stature2 = upright * upright;
+  float cover = 1.0 - exp(-area * sqrt(1.0 + stature2 * dot(toEye, toEye)));
+  float open = exp(-area * sqrt(1.0 + stature2 * dot(toSun, toSun)));
+  vec3 color = mix(species.foot, species.crown, 0.6);
+  vec3 normal = vec3(0.0, 1.0, 0.0);
+  float sunlit = 0.25 + 0.6 * open;
+
+  // Taille moyenne de la silhouette, plus haute que large vue de biais
+  float fade = smoothstep(1.4, 3.0, (radii.x + radii.y) * sqrt(sqrt(1.0 + stature2 * dot(toEye, toEye))) / pixel);
+  if (detailed && fade > 0.0) {
+    mat2 jacobian;
+    vec2 q = float(scale) * octaveSpace(x, octave, jacobian);
+    mat2 turn = cell * float(scale) * jacobian;
+    uvec2 base = uOctCell[octave] * scale + 31337u;
+    vec2 fl = floor(q);
+    q -= fl;
+    base += uvec2(ivec2(fl));
+    toEye = turn * toEye;
+    toSun = turn * toSun;
+    PlantHit hit = tracePlants(q, base, toEye, 0.0, 0u, species, density, pixel);
+    PlantHit shade = tracePlants(q + (toEye - toSun) * hit.height, base, toSun, hit.height, hit.bits, species, density, 0.12);
+    // Tout à fait à l'ombre d'une plante, un point n'a plus à chercher celle du relief
+    float lit = 1.0 - shade.cover;
+    vec3 seen = vec3(1.0);
+    vec3 up = vec3(0.0, 1.0, 0.0);
+    float light = 1.0;
+    if (hit.cover > 0.0) {
+      vec4 a = randomBytes(hashBits(uvec2(hit.bits, 40503u)));
+      float rise = clamp(hit.height / (hit.radius * species.stature * (1.0 + species.raised)), 0.0, 1.0);
+      up = vec3(transpose(turn) * hit.side.xy, 0.0).xzy;
+      up.y = max(hit.side.z, -0.3) / species.stature + 0.25;
+      float size = hit.radius * cell;
+      float leaves;
+      if (species.blades > 0.0) {
+        // Brins dressés autour du pied, plus ou moins penchés et longs : la silhouette s'effiloche vers le haut
+        vec2 around = normalize(hit.side.xy + 1e-3);
+        vec2 lean = 5.0 * a.zw * rise;
+        leaves = 1.1 * noised(10.0 * around + lean, uvec2(hit.bits)).x * smoothstep(1.5, 3.0, 0.2 * size / width);
+        hit.cover *= smoothstep(-0.1, 0.1, 0.65 - rise + 0.9 * leaves);
+        up.y += 1.1;
+      } else {
+        // Feuillage confus : masses à peine marquées, puis rameaux qui déchiquettent la silhouette et y font des trouées
+        vec4 n[2];
+        for (int i = 0; i < 2; i++) {
+          float scale = i == 0 ? 3.1 : 7.3;
+          n[i] = grainNoise(scale * hit.side, uvec3(hit.bits, 7u, 11u + uint(i))) * smoothstep(1.0, 2.5, size / (scale * width));
+        }
+        up -= (0.2 * n[0].xyz + 0.5 * n[1].xyz).xzy;
+        // Bouquets de feuilles : une teinte par petite cellule aux bords déformés, nette là où un bruit serait flou
+        float leaf = hash3(uvec3(ivec3(floor(15.0 * hit.side + 3.0 * n[1].xyz))) + hit.bits) - 0.5;
+        leaf *= smoothstep(0.35, 1.0, size / (15.0 * width));
+        leaves = 0.4 * n[0].w + 1.3 * n[1].w + leaf;
+        hit.cover *= smoothstep(-0.05, 0.05, hit.inside + 0.9 * n[0].w + 1.2 * n[1].w + 0.9 * leaf + 0.05);
+      }
+      rise = clamp(rise + 0.2 * leaves, 0.0, 1.0);
+      // Touffes vertes ou grises parmi les sèches
+      if (species.blades > 0.0) seen = mix(vec3(1.0), vec3(0.55, 0.7, 0.75), a.w * a.w);
+      seen *= mix(species.foot, species.crown, rise) * (0.75 + 0.5 * a.x) * mix(vec3(1.0), vec3(1.1, 1.0, 0.95), a.y * a.y);
+      seen *= max(1.0 + 0.8 * leaves, 0.25);
+      up = normalize(up);
+      light = lit;
+    }
+    // Les moyennes sont pondérées par la part couverte
+    float weight = mix(cover, hit.cover, fade);
+    float share = weight > 0.0 ? fade * hit.cover / weight : 0.0;
+    cover = weight;
+    color = mix(color, seen, share);
+    normal = mix(normal, up, share);
+    sunlit = mix(sunlit, light, share);
+    open = mix(open, lit, fade);
+  }
+  float room = (1.0 - plants.cover) * cover;
+  plants.color += room * color;
+  plants.normal += room * normal;
+  plants.sunlit += room * sunlit * plants.ground;
+  plants.ground *= open;
+  plants.cover += room;
+}
+
+// Hauteur du gazon, dans [0, 1] environ : mottes, touffes et brins, au point places + slants * h dans l'espace de chaque
+// échelle. fade : poids de chaque échelle, effacée sous quelques pixels
+float meadowHeight(vec2 places[MEADOW_OCTAVES.length()], vec2 slants[MEADOW_OCTAVES.length()], float h,
+  float fade[MEADOW_OCTAVES.length()]) {
+  float height = 0.5;
+  for (int i = 0; i < fade.length(); i++) {
+    if (fade[i] <= 0.0) break;
+    height += fade[i] * hybridNoised(places[i] + slants[i] * h, uOctCell[int(MEADOW_OCTAVES[i])], 0.7).x;
+  }
+  return height;
+}
+
+// Valeur de meadow() quand les brins sont plus fins qu'un pixel, calée pour que la prairie garde sa teinte au loin
+const vec3 MEADOW_MEAN = vec3(0.59, 0.82, 0.0);
+
+// Gazon vu de près : le rayon descend dans l'herbe, de hauteur `tall` (m), jusqu'au premier brin plus haut que lui, ce qui
+// dresse les brins à l'écran et cache leur pied. Renvoie (hauteur relative de l'impact, part de soleil, brin), dont la
+// moyenne ne dépend guère de la distance
+vec3 meadow(vec2 x, float tall, vec3 ground, vec3 view, float footprint) {
+  const int LAST = MEADOW_OCTAVES.length() - 1;
+  float fade[MEADOW_OCTAVES.length()];
+  for (int i = 0; i <= LAST; i++) {
+    fade[i] = MEADOW_WEIGHTS[i] * smoothstep(1.5 * footprint, 4.0 * footprint, uScale / exp2(MEADOW_OCTAVES[i]));
+  }
+  if (fade[0] <= 0.0) return MEADOW_MEAN;
+  // Le point et les deux rayons dans l'espace de chaque échelle
+  vec2 toEye = tall * plantSlant(-view, ground, 1.0, MEADOW_REACH);
+  vec2 toSun = 0.25 * tall * plantSlant(uSunDir, ground, 1.0, MEADOW_REACH);
+  vec2 places[MEADOW_OCTAVES.length()], slants[MEADOW_OCTAVES.length()], suns[MEADOW_OCTAVES.length()];
+  for (int i = 0; i <= LAST; i++) {
+    if (fade[i] <= 0.0) break;
+    mat2 jacobian;
+    places[i] = octaveSpace(x, int(MEADOW_OCTAVES[i]), jacobian);
+    slants[i] = jacobian * toEye;
+    suns[i] = jacobian * toSun;
+  }
+  const int STEPS = 8;
+  // Départ décalé d'un pixel à l'autre : les pas ne dessinent pas de tranches
+  float h = 1.0 + (hash(uvec2(gl_FragCoord.xy) + 911u) - 0.5) / float(STEPS), gap = 1.0, height = 0.0;
+  for (int i = 0; i < STEPS; i++) {
+    float previous = gap;
+    height = meadowHeight(places, slants, h, fade);
+    gap = h - height;
+    if (gap <= 0.0) {
+      h -= gap / ((previous - gap) * float(STEPS));
+      break;
+    }
+    h -= 1.0 / float(STEPS);
+  }
+  h = clamp(h, 0.0, 1.0);
+  // Nuance propre à chaque brin
+  float blade = 0.0;
+  for (int j = 0; j <= LAST; j++) {
+    if (fade[j] <= 0.0) break;
+    vec2 at = places[j] + slants[j] * h;
+    places[j] = at + suns[j];
+    slants[j] = vec2(0.0);
+    if (j < LAST - 1) continue;
+    float tone = hash(uvec2(ivec2(floor(at))) + uOctCell[int(MEADOW_OCTAVES[j])]) - 0.5;
+    blade = mix(blade, tone, fade[j] / MEADOW_WEIGHTS[j]);
+  }
+  // Ombre des brins voisins
+  float over = meadowHeight(places, slants, 0.0, fade) - h - 0.12;
+  // Près de la distance où l'herbe n'est plus qu'une teinte, elle s'y fond
+  vec3 near = vec3(h, 1.0 - 0.7 * smoothstep(-0.1, 0.35, over), blade);
+  return mix(MEADOW_MEAN, near, smoothstep(0.0, 0.8 * MEADOW_WEIGHTS[0], fade[0]));
+}
+
+// Direction vers laquelle courent la houle et les vagues (unitaire)
+const vec2 SWELL_DIR = vec2(0.8, 0.6);
+
+// Bord de mer en un point : ce que les vagues y laissent
+struct Surf {
+  // Part d'écume
+  float foam;
+  // Part couverte par l'eau de la dernière vague, qui monte en langues sur le sable au-dessus de uWater
+  float film;
+};
+
+// height : altitude du sol au-dessus de l'eau (m), négative sur le fond ; uphill : sa pente. Les vagues déferlent en lignes
+// qui suivent la rive : leur rang est la distance au bord de la dernière langue, ondulée par un bruit large. Chacune a un
+// front net et festonné du côté de la terre, puis une mousse qui se troue et se défait vers le large ; elle manque par
+// endroits. Au loin, il en reste la part moyenne
+// Au pied d'une falaise (cliffy), le ressac blanchit en outre l'eau et la roche par paquets
+Surf surf(vec2 x, float height, vec2 uphill, float cliffy, float footprint) {
+  Surf s = Surf(0.0, 0.0);
+  if (cliffy > 0.0) {
+    float churn = vegetationNoise(x, vec2(26.3, -9.9), 6, 16, 0.85, footprint);
+    s.foam = cliffy * smoothstep(0.0, 0.2, churn + 0.12 - (height > 0.0 ? 0.5 : -0.2) * height) * (0.75 + 0.6 * churn);
+  }
+  float slope = clamp(length(uphill), 0.02, 0.4);
+  float offshore = -height / slope;
+  float exposure = 0.45 + 0.55 * smoothstep(-0.5, 0.7, dot(uphill, SWELL_DIR) / slope);
+  float reach = exposure * (1.0 - smoothstep(0.3, 1.0, offshore / (SURF_WIDTH * exposure)));
+  if (reach <= 0.0 || offshore < -1.9 * RUNUP * exposure) return s;
+  float wide = vegetationNoise(x, vec2(14.2, -27.9), 6, 8, 0.6, footprint);
+  float scallops = vegetationNoise(x, vec2(-33.1, 9.4), 8, 13, 0.6, footprint);
+  // Langues de la dernière vague : lobes arrondis vers le haut de la plage, séparés par des pointes vers le large
+  mat2 jacobian;
+  float lobes = abs(hybridNoised(octaveSpace(x, 9, jacobian) - 14.3 + 0.4 * scallops, uOctCell[9], 0.8).x)
+    + 0.5 * abs(hybridNoised(octaveSpace(x, 10, jacobian) + 6.9, uOctCell[10], 0.8).x);
+  float tongue = offshore + exposure * RUNUP * clamp(0.25 + 0.5 * wide + 1.3 * lobes, 0.0, 1.9);
+  s.film = smoothstep(0.0, max(0.25, footprint), tongue) * (1.0 - smoothstep(0.4, 0.9, height)) * (1.0 - 0.85 * cliffy);
+  if (s.film <= 0.0) return s;
+  float rank = (offshore + 16.0 * wide + 4.0 * scallops) / SURF_SPACING;
+  float line = floor(rank);
+  float behind = rank - line;
+  float present = vegetationNoise(x, vec2(7.3, -3.9) * line + 50.3, 6, 8, 0.7, footprint);
+  float strength = reach * smoothstep(-0.12, 0.35, present + 0.35 * reach) * smoothstep(-1.0, 3.0, offshore);
+  // Le bord de la langue garde un ourlet, plus épais par endroits ; derrière lui, l'eau redescend presque claire
+  float hem = (0.6 + 0.5 * exposure) * exp(-tongue / mix(0.4, 2.4, smoothstep(-0.3, 0.5, present + wide)));
+  float lacing = min(max(1.3 * strength * exp(-4.5 * behind), hem), 1.1);
+  if (lacing <= 0.04) return s;
+  // Mousse : pleine par paquets près du front, puis percée de mailles de tailles inégales, aux cloisons d'épaisseur
+  // variable et aux bords rongés, avec un grain de bulles
+  float clots = vegetationNoise(x, vec2(41.9, 6.6), 10, 12, 0.8, footprint);
+  float fray = vegetationNoise(x, vec2(-11.4, 52.7), 14, 17, 0.85, footprint);
+  vec2 warp = 0.35 * vec2(clots, fray);
+  float large = abs(hybridNoised(octaveSpace(x, 11, jacobian) + 3.7 + warp, uOctCell[11], 0.8).x);
+  float small = abs(hybridNoised(octaveSpace(x, 13, jacobian) - 8.1 + warp, uOctCell[13], 0.8).x);
+  float web = 1.0 - min((1.6 - 1.0 * clots) * large, (2.0 + 2.0 * clots) * small + 0.12);
+  float cover = smoothstep(0.98 - lacing, 1.34 - lacing, web + 0.45 * fray + 0.35 * clots)
+    * smoothstep(0.04, 0.2, lacing) * mix(0.45, 1.0, smoothstep(0.1, 0.7, lacing)) * (0.9 + 0.35 * fray);
+  float detail = smoothstep(2.0 * footprint, 5.0 * footprint, 1.5);
+  s.foam = max(s.foam, s.film * clamp(mix(0.5 * lacing, cover, detail), 0.0, 1.0));
+  return s;
+}
+
+// detailed : plantes, brins, pierres et écume un à un tout près ; sinon (reflets) les plantes gardent leur teinte moyenne et le
+// reste est omis, ce qui allège tout le shader
+vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
   float footprint = t * lodPixelAngle;
   // Vu en rasant, un pixel couvre 1/cos plus de sol en profondeur : un détail encore visible en largeur y serait
   // écrasé en stries parallèles à l'horizon, il s'efface donc selon l'empreinte en profondeur
@@ -593,9 +929,20 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
   float flatVariation = colorVariation(p.xz);
   float desert = c.y;
   float gentleSlope = mix(s.normal.y, s.coarse.y, 0.5);
+  float coastal = seaCoast(c.x);
+  // Côte à falaise : au pied, éboulis à la place de la plage, roche mouillée et algues entre les marées
+  float cliffy = 0.0, rubble = 0.0;
+  if (coastal > 0.0 && c.z > 0.0 && p.y < uWater + 1.3 * CLIFF_HEIGHT) {
+    float lift = cliffHeight(p.xz, c.z);
+    cliffy = coastal * smoothstep(3.0, 12.0, lift);
+    // Le pied reste sous la mi-hauteur de la falaise ; au-dessus, c'est son plateau
+    float foot = min(0.6 * lift, 12.0);
+    rubble = cliffy * (1.0 - s.wall) * (1.0 - smoothstep(0.7 * foot, foot + 0.01, p.y - uWater));
+  }
 
   // Nuances du sable, de 375 m à 6 m
-  float sandVariation = flatVariation + 0.6 * vegetationNoise(p.xz, vec2(27.7, -15.1), 7, 10, 0.7, depthFootprint);
+  float sandVariation = flatVariation;
+  if (desert > 0.0 || c.x < 0.3) sandVariation += 0.6 * vegetationNoise(p.xz, vec2(27.7, -15.1), 7, 10, 0.7, depthFootprint);
 
   // Sable des ergs, entre les dunes duquel affleure le sol dur (reg). Les faces les plus raides (jusqu'à 53°) restent du sable
   float erg = ergWeight(desert);
@@ -605,6 +952,9 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
     // Le pied des dunes s'étale plus ou moins loin sur le sol dur
     dunes = smoothstep(0.1, 0.8, depth * (1.0 + 0.8 * sandVariation)) * smoothstep(0.45, 0.6, gentleSlope);
   }
+  // Haut des plages des côtes marines
+  float beachTop = uWater + 0.5 + 3.5 * (0.5 + 0.5 * flatVariation);
+  Plants plants = Plants(0.0, vec3(0.0), vec3(0.0), 0.0, 1.0);
   // Sous une couche de sable complète, ni roche ni végétation ne se voient
   bool buried = erg >= 1.0 && dunes >= 1.0;
   float steepVariation = (buried || steep <= 0.0) && p.y + 400.0 < uSnow ? 0.0 : rockVariation(p);
@@ -615,59 +965,93 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
     // Creux et bosses de 375 m et moins, à toute distance : positif dans les vallons, négatif sur les croupes
     float valley = clamp((s.broadHeight - s.height) / 30.0, -1.0, 1.0);
 
-    // Roche : gris froid en climat tempéré (sol nu plus brun hors des pentes raides), brun-rouge en climat aride,
-    // tachée à plusieurs échelles
-    float stain = rockStain(p, footprint);
-    float tone = clamp(0.5 + 0.35 * variation + 0.35 * stain, 0.0, 1.0);
-    col = mix(
-      mix(vec3(0.065, 0.068, 0.068), vec3(0.17, 0.17, 0.165), tone) * mix(vec3(0.8, 0.77, 0.72), vec3(1.0), steep),
-      mix(vec3(0.2, 0.1, 0.055), vec3(0.36, 0.2, 0.11), tone),
-      desert
-    );
-
-    // Strates sur les pentes raides, absentes par endroits, et cachées par les débris là où la paroi s'adoucit
-    float bedding = steep * smoothstep(-0.25, 0.3, steepVariation) * (1.0 - smoothstep(0.6, 0.85, s.normal.y))
-      * smoothstep(2.0 * footprint, 6.0 * footprint, STRATA_THICKNESS);
-    if (bedding > 0.0) {
-      float bed = bedding * strataTone(p, 0.35 * steepVariation + 0.25 * stain, footprint);
-      col *= 1.0 + bed * vec3(0.32, 0.27, 0.2);
-    }
-
-    // Roche nue des parois, matière comprise
-    float rocky = max(steep, s.wall);
-    if (rocky > 0.0) micro = rockMatter(p, s.normal, stain, sqrt(footprint * depthFootprint), rocky, col);
-
-    // Lichens : taches gris-vert sur la roche tempérée, sous la limite de la végétation
-    float lichen = (1.0 - desert) * (1.0 - smoothstep(uVegetation, uVegetation + 800.0, p.y));
-    if (lichen > 0.0) {
-      lichen *= smoothstep(-0.1, 0.4, rockVariation(p + 31.7));
-      col *= mix(vec3(1.0), vec3(0.8, 0.9, 0.72), 0.6 * lichen);
-    }
-
-    // Végétation : là où les formes (et non le détail du pixel) sont peu pentues, davantage dans les creux,
-    // sous la limite de végétation, hors désert
+    // Sol vivant : là où les formes (et non le détail du pixel) sont peu pentues, davantage dans les creux, sous la limite
+    // de végétation, hors désert. L'aridité n'y rend pas l'herbe transparente : elle l'éclaircit, plaque par plaque
+    // (turf : part de gazon), sur un sol clair
     float gentle = mix(s.normal.y, s.coarse.y, 0.75) - 0.06 * s.cavity + 0.04 * variation;
-    float vegetation = smoothstep(0.8, 0.93, gentle) * (1.0 - smoothstep(0.2, 1.0, desert))
+    float vegetation = smoothstep(0.8, 0.93, gentle) * (1.0 - smoothstep(0.55, 0.9, desert))
       * (1.0 - smoothstep(uVegetation - 200.0, uVegetation + 200.0, p.y + variation * 250.0));
+    // Grève des lacs et des rivières : l'herbe y laisse place au gravier et à la vase, d'autant plus loin que la rive est
+    // plate et le bruit généreux ; rien sur les berges raides
+    float strand = 0.0, strandNoise = 0.0;
+    if (coastal < 1.0 && p.y < uWater + 3.5) {
+      strandNoise = vegetationNoise(p.xz, vec2(33.8, -12.6), 6, 13, 0.75, depthFootprint);
+      float top = uWater + 0.7 + 2.2 * strandNoise;
+      strand = (1.0 - coastal) * smoothstep(0.93, 0.985, s.coarse.y) * (1.0 - smoothstep(top - 0.12, top + 0.12, p.y));
+    }
+    // Au sommet des falaises, l'herbe s'arrête en liseré rongé, tant qu'il couvre plus d'un pixel
+    float rim = 1.0 - smoothstep(0.7, 1.4, depthFootprint);
+    if (cliffy > 0.0 && rubble <= 0.0 && rim > 0.0) {
+      float ragged = vegetationNoise(p.xz, vec2(9.1, -44.6), 9, 14, 0.8, depthFootprint);
+      // Le bord est proche si le sol plonge à quelques mètres dans la pente. Les deux altitudes ont le même détail : celle
+      // de p n'est exacte qu'à la précision d'impact du rayon, de plusieurs mètres au loin
+      vec2 beyond = p.xz + normalize(s.coarse.xz + 1e-6) * max(4.0 + 18.0 * ragged, 0.3);
+      float octaves = min(lod(t), 9.0), wallSlope;
+      float drop = terrain(p.xz, c, octaves, wallSlope) - terrain(beyond, c, octaves, wallSlope);
+      vegetation *= 1.0 - rim * smoothstep(1.5, 4.0, drop);
+    }
+    vegetation *= (1.0 - strand) * (1.0 - rubble);
+    // Les plantes ont du relief : vues de biais, elles s'écrasent moins que le sol, et s'effacent selon l'empreinte moyenne
+    float plantFootprint = sqrt(footprint * depthFootprint);
+    // Plaques d'herbe de 95 m à 6 m
+    float patches = vegetation > 0.0 ? vegetationNoise(p.xz, vec2(-41.7, 23.9), 6, 10, 0.85, plantFootprint) : 0.0;
+    float turf = vegetation;
+    if (desert > 0.0) turf *= smoothstep(-0.15, 0.15, 0.4 - 1.6 * desert + patches + 0.3 * flatVariation + 0.4 * valley);
+
+    if (turf < 1.0) {
+      // Sous la terre d'une steppe, il n'en paraît que des pierres : sa teinte moyenne suffit
+      bool exposed = vegetation < 1.0 || desert < 0.2;
+      // Roche : gris froid en climat tempéré (sol nu plus brun hors des pentes raides), brun-rouge en climat aride,
+      // tachée à plusieurs échelles
+      float stain = exposed ? rockStain(p, footprint) : 0.0;
+      float tone = clamp(0.5 + 0.35 * variation + 0.35 * stain, 0.0, 1.0);
+      col = mix(
+        mix(vec3(0.065, 0.068, 0.068), vec3(0.17, 0.17, 0.165), tone) * mix(vec3(0.8, 0.77, 0.72), vec3(1.0), steep),
+        mix(vec3(0.2, 0.1, 0.055), vec3(0.36, 0.2, 0.11), tone),
+        desert
+      );
+
+      // Strates sur les pentes raides, absentes par endroits, et cachées par les débris là où la paroi s'adoucit
+      float bedding = steep * smoothstep(-0.25, 0.3, steepVariation) * (1.0 - smoothstep(0.6, 0.85, s.normal.y))
+        * smoothstep(2.0 * footprint, 6.0 * footprint, STRATA_THICKNESS);
+      if (bedding > 0.0) {
+        float bed = bedding * strataTone(p, 0.35 * steepVariation + 0.25 * stain, footprint);
+        col *= 1.0 + bed * vec3(0.32, 0.27, 0.2);
+      }
+
+      // Roche nue des parois, matière comprise
+      float rocky = max(steep, s.wall);
+      if (rocky > 0.0) micro = rockMatter(p, s.normal, stain, sqrt(footprint * depthFootprint), rocky, col);
+
+      // Lichens : taches gris-vert sur la roche tempérée, sous la limite de la végétation
+      float lichen = (1.0 - desert) * (1.0 - smoothstep(uVegetation, uVegetation + 800.0, p.y));
+      if (lichen > 0.0 && exposed) {
+        lichen *= smoothstep(-0.1, 0.4, rockVariation(p + 31.7));
+        col *= mix(vec3(1.0), vec3(0.8, 0.9, 0.72), 0.6 * lichen);
+      }
+    }
+
+    // Grève et éboulis
+    if (strand > 0.0) col = mix(col, mix(STRAND_COLOR, STRAND_DRY_COLOR, desert) * (1.0 + 0.5 * strandNoise), 0.85 * strand);
+    col = mix(col, vec3(0.2, 0.19, 0.17), 0.7 * rubble);
 
     // Sol nu hors des parois : terre et cailloutis, semés de pierres en plaques et en coulées dans la pente, plus
     // grosses et plus nombreuses au pied des versants et dans les creux
-    float bare = vegetation < 1.0 ? 1.0 - steep : 0.0;
+    float bare = turf < 1.0 ? 1.0 - steep : 0.0;
     if (bare > 0.0) {
-      // Empreinte moyenne : les pierres ont du relief, vues de biais elles s'écrasent moins que le sol
-      float stoneFootprint = sqrt(footprint * depthFootprint);
-      float patches;
-      vec3 ground = bareGround(p.xz, depthFootprint, patches);
+      float clods;
+      vec3 ground = bareGround(p.xz, depthFootprint, clods);
       float slide = 0.0;
       float slideCell = uScale / exp2(float(STONE_SLIDE_OCTAVE));
       float slideFade = smoothstep(2.0 * depthFootprint, 4.0 * depthFootprint, 0.25 * slideCell);
       float incline = smoothstep(0.03, 0.15, 1.0 - s.coarse.y);
-      if (slideFade * incline > 0.0) {
+      if (detailed && slideFade * incline > 0.0) {
         vec2 across;
         slide = slideFade * incline * avalancheStreaks(p.xz, STONE_SLIDE_OCTAVE, normalize(s.coarse.xz + 1e-5), across).x;
       }
       // Vers les parois et sous l'herbe, les pierres rapetissent et disparaissent, sans devenir transparentes
-      float density = 0.1 - 1.8 * steep - s.wall - 1.5 * vegetation * vegetation + 0.6 * incline + 0.25 * valley + 1.4 * slide + patches
+      float density = 0.1 - 1.8 * steep - s.wall - 1.5 * turf * turf + 0.6 * incline + 0.25 * valley + 1.4 * slide + clods
+        + 0.25 * strand + 0.75 * rubble
         // Ni sur une face raide du détail, où elles s'étireraient en dents
         - 2.5 * (1.0 - smoothstep(0.5, 0.72, s.normal.y));
       Stones stones = Stones(0.0, vec2(0.0), 1.0, 1.0);
@@ -675,10 +1059,21 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
       float sunHeight = dot(uSunDir, s.coarse);
       vec2 sunPlane = uSunDir.xz - s.coarse.xz * (uSunDir.y + sunHeight) / (1.0 + s.coarse.y);
       vec3 sun = vec3(normalize(sunPlane + 1e-5), max(sunHeight, 0.0) / max(length(sunPlane), 1e-3));
-      for (int i = 0; i < STONE_DENSITY.length(); i++) {
-        addStones(p.xz, STONE_OCTAVE + i, min(density + STONE_DENSITY[i], 1.0), s.coarse, sun, stoneFootprint, stones);
+      for (int i = 0; detailed && i < STONE_DENSITY.length(); i++) {
+        float local = i < 3 ? 0.5 * rubble - 0.4 * strand - 0.35 * vegetation * smoothstep(0.0, 0.2, desert) : 0.0;
+        addStones(p.xz, STONE_OCTAVE + i, min(density + STONE_DENSITY[i] + local, 1.0), s.coarse, sun, plantFootprint, stones);
       }
       bare *= 1.0 - s.wall;
+      // Sol clair des steppes : terre pâle et croûtes blanchies par plaques, que les pierres percent
+      if (desert > 0.0) {
+        vec3 soil = mix(vec3(0.27, 0.19, 0.11), vec3(0.43, 0.33, 0.2), smoothstep(-0.7, 0.8, 0.8 * patches + 0.4 * flatVariation - 0.5 * valley + 0.06 * ground.x));
+        float earth = vegetation * smoothstep(0.0, 0.2, desert) * (1.0 - stones.cover);
+        // Les pierres y sont poussiéreuses, à peine plus sombres que lui
+        col = mix(col, 0.75 * soil, 0.65 * vegetation * smoothstep(0.0, 0.2, desert) * stones.cover);
+        col = mix(col, soil, earth);
+        // Terre battue, moins bosselée que les versants
+        ground.yz *= 1.0 - 0.6 * earth;
+      }
       col *= (1.0 + bare * (0.1 * ground.x + 0.2 * slide)) * stones.tint;
       // Pente dans le plan du versant, ramenée en 3D
       vec2 g = sideways * stones.slope + bare * (1.0 - stones.cover) * ground.yz;
@@ -687,43 +1082,84 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
       micro = (1.0 - stones.cover) * micro + vec3(g.x, -rise, g.y);
       s.sunlit = mix(1.0, stones.sunlit, sideways);
       // Celles qui restent dépassent de l'herbe
-      vegetation *= 1.0 - stones.cover;
+      turf *= 1.0 - stones.cover;
     }
 
     if (vegetation > 0.0) {
-      // Herbe : teinte qui varie doucement de quelques mètres à quelques centaines (frais, sec, plus sombre), touffes
-      // de 6 m à 70 cm et brins de 40 cm à 2 cm, effacés selon l'empreinte en profondeur
-      float patches = (0.5 + 0.5 * sideways) * vegetationNoise(p.xz, vec2(-41.7, 23.9), 8, 12, 0.6, depthFootprint);
-      float tufts = sideways * vegetationNoise(p.xz, vec2(5.3, 61.2), 10, 13, 0.8, depthFootprint);
-      float blades = sideways * vegetationNoise(p.xz, vec2(-12.7, 44.1), 14, 18, 1.0, depthFootprint);
-      float dryness = clamp(0.5 + 0.45 * flatVariation + 0.35 * patches + 0.3 * tufts + 0.3 * blades, 0.0, 1.0);
-      vec3 grass = mix(vec3(0.075, 0.115, 0.04), vec3(0.15, 0.15, 0.07), dryness);
-      grass *= 1.0 + 0.4 * tufts + 0.8 * blades;
-      // Vers le désert, l'herbe sèche en steppe paille plutôt que de se mêler au sol brun
-      grass = mix(grass, vec3(0.2, 0.16, 0.075) * (1.0 + 0.3 * tufts), smoothstep(0.0, 0.5, desert));
+      // Herbe : plaques fraîches, sèches ou plus sombres, d'espèces différentes
+      float dryness = clamp(0.45 + 0.45 * flatVariation + 0.95 * patches - 0.35 * valley, 0.0, 1.0);
+      vec3 grass = mix(vec3(0.06, 0.1, 0.03), vec3(0.17, 0.155, 0.07), dryness);
+      // Vers le désert, elle sèche en steppe paille
+      float dry = smoothstep(0.0, 0.45, desert);
+      grass = mix(grass, vec3(0.2, 0.16, 0.075), dry);
 
       // Forêt : massifs dont la couverture varie selon les régions, plutôt dans les vallons et sur les versants
-      // que sur les croupes, aux lisières découpées
+      // que sur les croupes, aux lisières découpées, où les arbres s'espacent
       float region = vegetationNoise(p.xz, vec2(-73.1, 12.4), 1, 2, 0.6, depthFootprint);
-      float edges = vegetationNoise(p.xz, vec2(31.9, -57.3), 4, 10, 0.6, depthFootprint);
-      float hillside = smoothstep(0.995, 0.93, s.coarse.y);
+      float edges = vegetationNoise(p.xz, vec2(31.9, -57.3), 4, 8, 0.6, plantFootprint);
+      float hillside = 1.0 - smoothstep(0.93, 0.995, s.coarse.y);
       float woods = 0.6 * edges + region + 0.5 * valley + 0.2 * hillside - 0.25;
-      float forest = 0.7 * smoothstep(0.0, 0.15, woods) * (1.0 - smoothstep(uVegetation - 600.0, uVegetation - 200.0, p.y));
-      grass = mix(grass, vec3(0.055, 0.08, 0.037) * (1.0 + 0.3 * edges), forest);
-      col = mix(col, grass, vegetation);
-      // Touffes en relief hors forêt, leurs sommets plus clairs
-      vec3 bumps = sideways * (1.0 - forest) * grassTufts(p.xz, depthFootprint);
-      col *= 1.0 + 0.25 * vegetation * bumps.x;
-      micro = mix(micro, vec3(bumps.y, 0.0, bumps.z), vegetation);
-      s.sunlit = mix(s.sunlit, 1.0, vegetation);
+      float treeLine = 1.0 - smoothstep(uVegetation - 700.0, uVegetation - 100.0, p.y + 250.0 * edges);
+      // Au loin, où les arbres ne se voient plus un à un : lisière nette, et grain de la canopée (groupes de houppiers et
+      // trouées de 47 à 12 m), gardé jusqu'à deux pixels
+      float far = smoothstep(0.8, 3.0, plantFootprint);
+      float canopy = far > 0.0 && woods > -0.2 ? far * vegetationNoise(p.xz, vec2(64.3, 18.8), 7, 9, 1.0, 0.6 * plantFootprint) : 0.0;
+      woods += 0.25 * canopy;
+      float forest = smoothstep(-0.04 + 0.07 * far, 0.16 - 0.07 * far, woods) * (1.0 - 0.7 * smoothstep(0.25, 0.6, -canopy)) * treeLine * (1.0 - smoothstep(0.05, 0.7, desert));
+      // Arbres isolés autour des massifs et dans les vallons
+      float trees = vegetation * (forest + (1.0 - forest) * treeLine * (1.0 - smoothstep(0.1, 0.5, desert))
+        * (0.12 * smoothstep(-0.45, 0.05, woods) + 0.01));
+      // En steppe, des fourrés serrés dans les creux et par plaques, clairsemés ailleurs ; ils s'effacent vers le désert
+      float thicket = (0.1 + 0.7 * smoothstep(-0.4, 1.0, patches + 0.7 * flatVariation + 0.9 * valley))
+        * (1.0 - smoothstep(0.45, 0.85, desert));
+      // Vers la plage, le massif s'éclaircit et finit en buissons
+      float inland = 1.0 - coastal * (1.0 - smoothstep(beachTop + 0.2, beachTop + 1.4, p.y));
+      trees *= inland;
+      float bushes = vegetation * (1.0 - forest)
+        * mix(0.05 + 0.12 * smoothstep(-0.3, 0.1, woods + 0.3 * patches) + 0.1 * valley, thicket, dry);
+      float tufts = vegetation * clamp(0.55 * (1.0 - smoothstep(0.35, 0.85, desert)) + 0.3 * patches + 0.2 * valley, 0.0, 1.0) * dry;
+      // Futaies plus ou moins claires, et résineux en altitude
+      float conifers = smoothstep(350.0, 900.0, p.y + 300.0 * flatVariation);
+
+      // Gazon, plus haut par plaques, sombre sous les arbres d'un massif (8 m environ)
+      float shaded = forest * plantPresence(vec3(p.x, p.y - uCamY, p.z), view, s.coarse, 8.0);
+      vec3 lawn = detailed && turf > 0.0 ? meadow(p.xz, 0.4 + 0.25 * patches, s.coarse, view, plantFootprint) : MEADOW_MEAN;
+      col = mix(col, grass * mix(0.15, 1.9, lawn.x) * (1.0 + 0.9 * lawn.z) * mix(1.0, 0.3, shaded), turf);
+      // Tiges sèches parmi les vertes
+      col *= mix(vec3(1.0), vec3(1.6, 1.35, 0.9), turf * dryness * smoothstep(0.2, 0.45, lawn.z));
+      // Fleurs éparses, au sommet des brins, par plaques blanches ou jaunes
+      float flower = step(0.475, lawn.z) * smoothstep(0.45, 0.6, lawn.x) * turf * (1.0 - forest) * smoothstep(0.0, 0.3, patches);
+      col = mix(col, mix(vec3(0.6, 0.6, 0.55), vec3(0.6, 0.45, 0.05), step(0.0, flatVariation)), flower);
+      micro *= 1.0 - turf;
+      s.sunlit = mix(s.sunlit, lawn.y, turf);
+
+      vec3 leaf = mix(vec3(0.070, 0.105, 0.043), vec3(0.044, 0.081, 0.037), conifers) * (1.0 + 0.8 * patches + 0.25 * flatVariation + 1.3 * canopy);
+      leaf = mix(leaf, vec3(0.095, 0.1, 0.045), dry);
+      vec3 shrub = mix(vec3(0.07, 0.1, 0.035), vec3(0.13, 0.12, 0.06), dry);
+      // Des plus hautes aux plus basses : arbres, jeunes arbres des massifs, buissons, touffes de deux tailles. Une
+      // boucle plutôt que des appels successifs : dupliqué, le code ralentirait tout le shader
+      float densities[PLANT_OCTAVES.length()] = float[](trees, vegetation * forest * mix(0.6, 1.0, inland), bushes, 0.6 * tufts, tufts);
+      for (int layer = 0; layer < densities.length(); layer++) {
+        if (densities[layer] <= 0.0 || plants.cover > 0.98) continue;
+        Species species = Species(vec2(0.25, 0.5), mix(1.2, 1.9, conifers), 0.9, 0.25 * leaf, leaf, 0.0);
+        if (layer == 2) species = Species(vec2(0.14, 0.45), 0.85, 0.6, 0.35 * shrub, shrub, 0.0);
+        else if (layer > 2) species = Species(vec2(0.2, 0.48), 0.95, 0.1, 0.45 * grass, 1.2 * grass, 1.0);
+        addPlants(p.xz, PLANT_OCTAVES[layer], uint(PLANT_SCALES[layer]), species, densities[layer], s.coarse, view, plantFootprint, footprint,
+          p.y - uCamY, detailed, plants);
+      }
     }
   }
 
-  // Plages des côtes marines (pas des lacs), de largeur variable, plaines arides, et ergs
-  float coastal = seaCoast(c.x);
-  float beachTop = uWater + 1.0 + 3.5 * (0.5 + 0.5 * flatVariation);
-  float beach = coastal * (1.0 - smoothstep(beachTop - 1.0, beachTop, p.y));
-  float sand = max(beach, desert * lowland(c.x)) * smoothstep(0.6, 0.85, gentleSlope);
+  // Plages des côtes marines (pas des lacs), de largeur variable, plaines arides, et ergs. L'herbe y avance en langues et
+  // en touffes, à bord net
+  float beach = 0.0;
+  if (cliffy < 1.0 && coastal > 0.0 && p.y < beachTop + 2.0) {
+    float front = p.y + 1.2 * vegetationNoise(p.xz, vec2(-22.9, 47.3), 7, 14, 0.75, depthFootprint);
+    beach = coastal * (1.0 - cliffy) * (1.0 - smoothstep(beachTop - 0.12, beachTop + 0.12, front));
+  }
+  // Dans les plaines arides, le sable arrive par nappes, de plus en plus serrées
+  float drift = desert > 0.0 ? smoothstep(-0.08, 0.08, desert * lowland(c.x) - 0.6 + 0.35 * sandVariation) : 0.0;
+  float sand = max(beach, drift) * smoothstep(0.6, 0.85, gentleSlope);
   sand = mix(sand, max(beach * smoothstep(0.6, 0.85, gentleSlope), dunes), erg);
   // Reg : sol dur brun, semé de gravier, que le vent saupoudre de sable
   float reg = erg * lowland(c.x) * smoothstep(0.75, 0.95, gentleSlope);
@@ -737,12 +1173,15 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
     micro.xz += reg * gravelSlope;
   }
   micro *= 1.0 - sand;
+  // Le sable recouvre les plantes
+  float above = 1.0 - smoothstep(0.3, 0.6, sand);
   s.sunlit = mix(s.sunlit, 1.0, sand);
   if (sand > 0.0) {
     vec3 sandColor = vec3(0.0);
     if (erg < 1.0) {
       // Sable de plage beige doré, sable aride ocre
-      sandColor = mix(vec3(0.76, 0.63, 0.41), vec3(0.68, 0.38, 0.16), desert) * (0.94 + 0.14 * sandVariation);
+      sandColor = mix(vec3(0.76, 0.63, 0.41), vec3(0.68, 0.38, 0.16), desert) * (0.94 + 0.14 * sandVariation)
+        * (1.0 + 0.09 * beach * vegetationNoise(p.xz, vec2(16.5, 38.2), 11, 18, 0.9, depthFootprint));
       // Rides, plus rares sur les pentes ; les crêtes, de grain plus grossier, sont un peu plus claires
       float rippleFade = smoothstep(3.0 * depthFootprint, 6.0 * depthFootprint, rippleWavelength());
       if (rippleFade > 0.0) {
@@ -762,9 +1201,64 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
     col = mix(col, sandColor, sand);
   }
 
-  // Rive mouillée : sable ou terre plus sombres juste au-dessus de l'eau
-  float wet = 1.0 - smoothstep(uWater + 0.2, uWater + 1.2 + 0.6 * flatVariation, p.y);
-  col *= 1.0 - 0.4 * wet;
+  // Rive : sable ou terre plus sombres juste au-dessus de l'eau, jusqu'à la limite des dernières vagues. Le sable humide
+  // reste un peu plus sombre jusqu'à la laisse de mer, traînée de débris interrompue ; la dernière vague y monte encore
+  float height = p.y - uWater;
+  if (height < 3.0) {
+    float wave = vegetationNoise(p.xz, vec2(3.9, 71.2), 7, 13, 0.65, depthFootprint);
+    float lap = vegetationNoise(p.xz, vec2(-7.7, 25.1), 11, 15, 0.8, depthFootprint);
+    float shore = max(coastal, erg);
+    float runup = mix(0.3, 0.6, shore) * (1.0 + 0.8 * wave + 0.5 * lap);
+    float wet = 1.0 - smoothstep(0.8 * runup, runup, height);
+    col *= 1.0 - 0.38 * wet;
+    if (rubble > 0.0 || (cliffy > 0.0 && s.wall > 0.0)) {
+      // Zone des marées : roche noircie, algues brunes et vertes, plus haut par endroits
+      float tide = cliffy * (1.0 - smoothstep(1.2 + 1.2 * wave, 2.2 + 1.2 * wave, height));
+      col *= mix(1.0, 0.8, tide);
+      col *= mix(vec3(1.0), vec3(0.62, 0.57, 0.36), tide * smoothstep(-0.1, 0.35, lap + 0.4 * wave + 0.4 - 0.4 * height));
+    }
+    if (beach > 0.0) {
+      float line = height - 1.15 - 0.45 * wave;
+      float damp = 1.0 - smoothstep(-0.04, 0.04, line);
+      col *= 1.0 - 0.13 * beach * (1.0 - wet) * damp;
+      // Ruissellement : fines rigoles dans la pente du sable humide
+      float rillFade = smoothstep(2.0 * depthFootprint, 5.0 * depthFootprint, 0.15);
+      if (detailed && rillFade * damp > 0.0) {
+        vec2 across;
+        float rill = avalancheStreaks(p.xz, 13, normalize(s.coarse.xz + 1e-5), across).x;
+        col *= 1.0 + 0.08 * beach * rillFade * damp * (1.0 - erg) * rill;
+      }
+      float debris = vegetationNoise(p.xz, vec2(-9.6, 13.7), 11, 16, 0.9, depthFootprint);
+      float wrack = (1.0 - smoothstep(0.03, 0.13, abs(line + 0.15 * debris))) * smoothstep(0.1, 0.3, debris + 0.3 * wave)
+        * smoothstep(2.0 * depthFootprint, 4.0 * depthFootprint, 1.5);
+      col = mix(col, vec3(0.09, 0.07, 0.045), 0.75 * beach * (1.0 - erg) * wrack);
+      // Galets et coquilles en semis, plus serrés le long de la laisse de mer
+      float scatter = 0.08 + 0.5 * lap + 0.3 * wave + 0.45 * exp(-6.0 * abs(line)) - 0.3 * erg;
+      Stones shells = Stones(0.0, vec2(0.0), 1.0, 1.0);
+      vec3 sun = vec3(normalize(uSunDir.xz + 1e-5), uSunDir.y / max(length(uSunDir.xz), 1e-3));
+      for (int i = 0; detailed && i < 3; i++) addStones(p.xz, BEACH_STONE_OCTAVE + i, scatter, s.coarse, sun, sqrt(footprint * depthFootprint), shells);
+      if (shells.cover > 0.0 || shells.sunlit < 1.0) {
+        col = mix(col, mix(vec3(0.3, 0.27, 0.23), vec3(0.7, 0.66, 0.58), smoothstep(0.9, 1.15, shells.tint)), 0.8 * beach * shells.cover);
+        col *= mix(1.0, shells.tint, 0.7 * beach);
+        s.sunlit = min(s.sunlit, mix(1.0, shells.sunlit, beach));
+        micro.xz = mix(micro.xz, shells.slope, beach * shells.cover);
+      }
+    }
+    // Dernière vague : film transparent et son ourlet d'écume, dans le prolongement de l'eau
+    if (detailed && coastal > 0.0) {
+      Surf edge = surf(p.xz, height, -s.coarse.xz / s.coarse.y, cliffy, sqrt(footprint * depthFootprint));
+      edge.film *= 1.0 - s.wall;
+      s.gloss = coastal * edge.film;
+      col = mix(col, mix(col, vec3(0.4, 0.35, 0.25), beach), 0.7 * s.gloss);
+      col = mix(col, vec3(0.75), 0.85 * coastal * (1.0 - s.wall) * edge.foam);
+      s.gloss *= 1.0 - edge.foam;
+      s.sunlit = mix(s.sunlit, 1.0, s.gloss * beach);
+      micro *= 1.0 - s.gloss * beach;
+    }
+    // Lacs : l'eau clapote en festons sur quelques décimètres
+    float lapping = (1.0 - shore) * (1.0 - smoothstep(0.0, 0.03, height - 0.05 - 0.11 * lap));
+    s.gloss = max(s.gloss, lapping * (1.0 - smoothstep(0.1, 0.3, 1.0 - s.coarse.y)));
+  }
 
   // Neige : la limite monte sur les versants au soleil et en climat aride ; elle tient dans les creux et
   // sur les pentes douces, moins sur les bosses ventées
@@ -790,14 +1284,23 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t) {
     s.sunlit = mix(s.sunlit, 1.0, snow);
   }
   s.normal = normalize(s.normal - micro);
-  return mix(col, vec3(0.85, 0.88, 0.92), snow);
+  col = mix(col, vec3(0.85, 0.88, 0.92), snow);
+  // Plantes, par-dessus le sol, et leur ombre
+  if (plants.cover > 0.0 || plants.ground < 1.0) {
+    above *= 1.0 - smoothstep(0.3, 0.6, snow);
+    float bare = 1.0 - above * plants.cover;
+    col = bare * col + above * plants.color;
+    s.normal = normalize(bare * s.normal + above * plants.normal);
+    s.sunlit = bare * s.sunlit * mix(1.0, plants.ground, above) + above * plants.sunlit;
+  }
+  return col;
 }
 
-vec3 shadeTerrain(vec3 p, float t, int shadowSteps) {
+vec3 shadeTerrain(vec3 p, float t, int shadowSteps, bool detailed) {
   Fields fields = fieldsAt(p.xz);
   vec3 c = climate(fields.value);
   Surface s = surfaceAt(p, fields, c, t);
-  vec3 albedo = terrainAlbedo(p, c, s, t);
+  vec3 albedo = terrainAlbedo(p, c, s, t, detailed);
   vec3 n = s.normal;
   float dif = max(dot(n, uSunDir), 0.0) * s.sunlit;
   float shadow = dif > 0.0 ? softShadow(p + n * max(0.05, t * pixelAngle * 2.0), uSunDir, t, shadowSteps, fields) : 0.0;
@@ -810,57 +1313,138 @@ vec3 shadeTerrain(vec3 p, float t, int shadowSteps) {
   vec3 antiSun = normalize(vec3(-uSunDir.x, 0.0, -uSunDir.z) + vec3(1e-4, 0.0, 0.0));
   vec3 slopes = sunCol * SUN_IRRADIANCE * 0.8;
   vec3 bounce = (ground * clamp(0.5 - 0.5 * n.y, 0.0, 1.0) + slopes * max(dot(n, antiSun), 0.0)) * 0.15 * occlusion;
-  return albedo * (sunCol * SUN_IRRADIANCE * dif * shadow + skyLight + bounce);
+  vec3 light = albedo * (sunCol * SUN_IRRADIANCE * dif * shadow + skyLight + bounce);
+  if (s.gloss > 0.0) {
+    vec3 rd = normalize(vec3(p.x, p.y - uCamY, p.z));
+    float fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(-rd, s.coarse), 0.0), 5.0);
+    vec3 r = reflect(rd, s.coarse);
+    light = mix(light, sky(normalize(vec3(r.x, abs(r.y) + 0.05, r.z)), 0.0), s.gloss * fresnel);
+  }
+  return light;
 }
 
 // ---------- Eau ----------
 
-// Hauteur des rides (m) : bruit 3D de la roche sur le plan d'eau, octaves de 18 m à 1 m effacées sous un pixel
-float waveHeight(vec3 p, float footprint) {
-  float h = 0.0;
-  for (int i = 2; i < ROCK_OCTAVES; i++) {
-    float fade = rockFade(i, footprint);
-    if (fade <= 0.0) break;
-    h += fade * 0.012 * ROCK_WAVELENGTHS[i] * gradientNoise3(rockSpace(p, i) + 0.37, uRockCell[i]);
+// Pente du plan d'eau (m/m) : clapot de l'octave WAVE_FIRST_OCTAVE à WAVE_LAST_OCTAVE du relief, allongé en travers du vent,
+// et en mer (sea = 1) une houle orientée. Ce qui est plus fin que le pixel s'efface de la pente et passe dans `variance`,
+// celle des pentes invisibles, qui brouille les reflets
+vec2 waveSlope(vec2 x, float footprint, float sea, out float variance) {
+  vec2 q = x / uScale;
+  mat2 jacobian = mat2(1.0 / uScale);
+  float wavelength = uScale;
+  vec2 slope = vec2(0.0);
+  variance = WAVE_CAPILLARY * WAVE_CAPILLARY;
+  for (int i = 0; i <= WAVE_LAST_OCTAVE; i++) {
+    if (i == SWELL_OCTAVE && sea > 0.0) {
+      float rms = sea * SWELL_SLOPE;
+      float fade = smoothstep(3.0 * footprint, 6.0 * footprint, wavelength / SWELL_PER_CELL);
+      // Deux trains qui se croisent sous un angle faible
+      if (fade > 0.0) {
+        float groups = 1.0 + 0.8 * octaveNoise(x, SWELL_OCTAVE - 2, vec2(8.8, 3.1)).x;
+        for (int k = 0; k < 2; k++) {
+          vec2 dir = normalize(SWELL_DIR + (k == 0 ? 0.12 : -0.45) * vec2(-SWELL_DIR.y, SWELL_DIR.x));
+          vec2 across = 6.2831853 * SWELL_PER_CELL * wavelength * (jacobian * dir);
+          vec3 n = gullyNoised(uOctFrac[i] + q + vec2(5.7, 11.3) * float(k + 1), uOctCell[i] + uint(k) * 977u, across);
+          // Par groupes : la houle s'efface puis reprend
+          slope += fade * groups * rms / (6.2831853 * SWELL_PER_CELL) * 1.4 * wavelength * (transpose(jacobian) * n.yz);
+        }
+      }
+      variance += (1.0 - fade * fade) * rms * rms;
+    }
+    if (i >= WAVE_FIRST_OCTAVE) {
+      float rms = WAVE_SLOPE * mix(0.7, 1.0, sea);
+      float fade = smoothstep(2.0 * footprint, 4.0 * footprint, wavelength);
+      if (fade > 0.0) {
+        vec3 n = hybridNoised(uOctFrac[i] + q + vec2(21.4, -8.6), uOctCell[i], 0.8);
+        vec2 g = 0.6 * wavelength * (transpose(jacobian) * n.yz);
+        // Pentes plus fortes dans le sens du vent : crêtes allongées en travers
+        slope += fade * rms * (g + 0.6 * dot(g, SWELL_DIR) * SWELL_DIR);
+      }
+      variance += (1.0 - fade * fade) * rms * rms;
+    }
+    q = 2.0 * (M2 * q);
+    jacobian = 2.0 * (M2 * jacobian);
+    wavelength *= 0.5;
   }
-  return h;
+  return slope;
+}
+// Plan d'eau en un point : climat, profondeur, normale et rayon réfléchi, une fois ses vagues prises en compte ; variance est
+// celle des pentes plus fines que le pixel
+struct WaterSurface {
+  Fields fields;
+  vec3 climate;
+  float sea;
+  float depth;
+  float variance;
+  vec3 normal;
+  vec3 reflected;
+};
+
+WaterSurface waterSurface(vec3 p, vec3 rd, float t) {
+  Fields fields = fieldsAt(p.xz);
+  vec3 c = climate(fields.value);
+  float sea = seaCoast(c.x);
+  float footprint = t * lodPixelAngle;
+  // Empreinte moyenne : les vagues ont du relief, vues en rasant elles s'écrasent moins que le sol
+  float depthFootprint = footprint / max(-rd.y, 0.02);
+  float waveFootprint = sqrt(footprint * min(depthFootprint, 6.0 * footprint));
+  float octaves = lod(t);
+  float depth = max(uWater - terrain(p.xz, fields, octaves), 0.0);
+  float variance;
+  vec2 slope = waveSlope(p.xz, waveFootprint, sea, variance);
+  // Les vagues s'amortissent au bord, où l'eau n'est plus qu'un film
+  slope *= smoothstep(0.0, 0.5, depth);
+  vec3 n = normalize(vec3(-slope.x, 1.0, -slope.y));
+  // En rasant, on voit surtout les facettes tournées vers l'œil : les pentes invisibles redressent la normale moyenne,
+  // ce qui relève le reflet vers le ciel et adoucit Fresnel. Aucune ne tourne le dos à l'œil
+  float facing = dot(-rd, n);
+  float tilt = sqrt(0.25 * facing * facing + variance) - 0.5 * facing;
+  n = normalize(n - tilt * vec3(normalize(rd.xz + 1e-6), 0.0).xzy);
+  vec3 r = reflect(rd, n);
+  // Une facette ne renvoie pas le regard sous l'horizon : le reflet reste au-dessus de la pente des rides invisibles
+  r = normalize(vec3(r.x, sqrt(r.y * r.y + variance), r.z));
+  return WaterSurface(fields, c, sea, depth, variance, n, r);
 }
 
-vec3 waterNormal(vec3 p, float t) {
-  float footprint = t * lodPixelAngle;
-  float e = max(footprint, 0.05);
-  float h = waveHeight(p, footprint);
-  return normalize(vec3(h - waveHeight(p + vec3(e, 0.0, 0.0), footprint), e, h - waveHeight(p + vec3(0.0, 0.0, e), footprint)));
+// Reflet allégé : détail plus grossier, budget de pas et ombres réduits, invisibles une fois mêlés au Fresnel.
+// En aperçu, plus grossier encore et sans ombre portée. Là où toutes les vagues sont plus fines que le pixel, le
+// relief se perd dans le reflet du ciel
+// Renvoie la part de ce relief dans le reflet, le reste étant le ciel, son point d'impact et la distance parcourue
+float traceReflection(vec3 p, float t, vec3 r, out vec3 hit, out float distance) {
+  hit = p;
+  distance = t;
+  bool preview = uPreview > 0.5;
+  float mirror = 1.0 - smoothstep(MIRROR_FOOTPRINT[0], MIRROR_FOOTPRINT[1], t * lodPixelAngle);
+  if (mirror <= 0.0) return 0.0;
+  float lodScale = preview ? 4.0 : 2.0;
+  float tr = march(p + vec3(0.0, 0.05, 0.0), r, 0.5, TMAX, t, lodScale, preview ? 80 : 200);
+  // Un reflet rasant épuise ses pas au-dessus du fond marin ou loin du relief : il reflète le ciel
+  if (tr <= 0.0) return 0.0;
+  hit = rayPoint(p, r, tr);
+  distance = t + tr;
+  float tl = distance * lodScale;
+  float gap = surfaceDistance(hit, tl, fieldsAt(hit.xz));
+  return gap < 2.0 * tl * lodPixelAngle && hit.y - gap >= uWater ? mirror : 0.0;
 }
 
 // Eau : reflet ridé du relief et du ciel selon Fresnel, reflet du soleil, fond visible et teinté par l'absorption
 // quand l'eau est peu profonde, écume au bord. rd : direction du rayon à la surface, courbure comprise (rayDir)
-vec3 shadeWater(vec3 p, vec3 rd, float t) {
-  vec3 n = waterNormal(p, t);
-  vec3 r = reflect(rd, n);
-  r.y = abs(r.y);
+vec3 shadeWater(vec3 p, vec3 rd, float t, WaterSurface water, vec3 reflection) {
+  Fields fields = water.fields;
+  vec3 c = water.climate, n = water.normal;
+  float sea = water.sea, depth = water.depth, variance = water.variance;
+  float footprint = t * lodPixelAngle;
+  float depthFootprint = footprint / max(-rd.y, 0.02);
+  float octaves = lod(t);
+  bool preview = uPreview > 0.5;
   float cosView = max(dot(-rd, n), 0.0);
   float fresnel = 0.02 + 0.98 * pow(1.0 - cosView, 5.0);
 
-  // Reflet allégé : détail plus grossier, budget de pas et ombres réduits, invisibles une fois mêlés au Fresnel.
-  // En aperçu, plus grossier encore et sans ombre portée
-  bool preview = uPreview > 0.5;
-  float lodScale = preview ? 3.0 : 2.0;
-  float tr = march(p + vec3(0.0, 0.05, 0.0), r, 0.5, TMAX, t, lodScale, preview ? 120 : 200);
-  // Un reflet rasant épuise ses pas au-dessus du fond marin, loin du relief : il reflète le ciel. Au bord, il touche
-  // la berge, ou part de sous la berge plus grossière du reflet : il la montre, sans quoi la rive aurait un liseré de ciel
-  vec3 hit = rayPoint(p, r, tr);
-  float tl = (t + tr) * lodScale;
-  if (tr > 0.0 && terrain(hit.xz, lod(tl)) < min(uWater, hit.y - tl * lodPixelAngle)) tr = -1.0;
-  vec3 reflection = sky(r, 0.0);
-  if (tr > 0.0) {
-    reflection = applyFog(shadeTerrain(hit, t + tr, preview ? 0 : 24), p, hit, 0.0);
-  }
-  float shadow = preview ? 1.0 : softShadow(p, uSunDir, t, 16, fieldsAt(p.xz));
+  // Au pied d'une falaise, l'ombre portée couvre la mer : elle est cherchée plus loin
+  float shadow = preview ? 1.0 : softShadow(p, uSunDir, t, c.z > 0.0 ? 40 : 16, fields);
 
-  // Reflet du soleil (GGX), d'autant plus diffus que l'eau est loin et que ses rides ne sont plus résolues
-  float roughness = clamp(0.06 + t * lodPixelAngle * 0.03, 0.06, 0.35);
-  float a2 = roughness * roughness * roughness * roughness;
+  // Reflet du soleil (GGX), d'autant plus diffus que les vagues ne sont plus résolues
+  float a2 = 2.0 * variance;
   vec3 halfway = normalize(uSunDir - rd);
   float nh = max(dot(n, halfway), 0.0);
   float distribution = a2 / (3.14159 * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
@@ -868,21 +1452,124 @@ vec3 shadeWater(vec3 p, vec3 rd, float t) {
   vec3 specular = sunCol * SUN_IRRADIANCE * shadow * distribution * sunFresnel / max(4.0 * cosView, 0.1);
 
   // Ce qu'on voit sous la surface : fond plus ou moins absorbé (le rouge disparaît le premier), puis la couleur
-  // propre de l'eau profonde. Sable clair sur les côtes marines ; vase sombre comme la rive mouillée dans les lacs et
-  // les rivières, dont le bord peu profond, plus fin qu'un pixel au loin, ferait sinon un liseré clair
+  // propre de l'eau profonde. Sable clair sur les côtes marines ; vase et gravier comme la grève dans les lacs et les
+  // rivières, dont le bord peu profond, plus fin qu'un pixel au loin, ferait sinon un liseré clair
   vec3 light = sunCol * SUN_IRRADIANCE * max(uSunDir.y, 0.0) * shadow + skyIrradiance(uWater, vec3(0.0, 1.0, 0.0));
-  float depth = max(uWater - terrain(p.xz, lod(t)), 0.0);
   vec3 absorption = exp(-vec3(0.35, 0.09, 0.06) * depth * 1.6);
-  float sea = seaCoast(climate(p.xz).x);
-  vec3 bed = mix(vec3(0.07, 0.07, 0.045), vec3(0.4, 0.35, 0.25), sea);
+  vec3 bed = 0.62 * mix(STRAND_COLOR, STRAND_DRY_COLOR, c.y);
+  float emerged = 0.0;
+  float cliffy = sea > 0.0 && c.z > 0.0 && depth < 5.0 ? sea * smoothstep(3.0, 12.0, cliffHeight(p.xz, c.z)) : 0.0;
+  float rocky = max(1.0 - sea, cliffy * (1.0 - smoothstep(1.5, 5.0, depth)));
+  if (rocky > 0.0 && depth < mix(1.8, 5.0, cliffy)) {
+    // Pierres de la grève ou de l'éboulis, qui continuent sous l'eau et s'y espacent ; au bord, elles la percent
+    Stones stones = Stones(0.0, vec2(0.0), 1.0, 1.0);
+    vec3 sun = vec3(normalize(uSunDir.xz + 1e-5), uSunDir.y / max(length(uSunDir.xz), 1e-3));
+    float silt = vegetationNoise(p.xz, vec2(33.8, -12.6), 8, 13, 0.75, depthFootprint);
+    for (int i = cliffy > 0.0 ? 0 : 3; i < STONE_DENSITY.length(); i++) {
+      addStones(p.xz, STONE_OCTAVE + i, min(0.4 + silt + (i < 3 ? 0.9 : 0.45) * cliffy - mix(0.7, 0.3, cliffy) * depth + STONE_DENSITY[i], 1.0), vec3(0.0, 1.0, 0.0), sun,
+        sqrt(footprint * depthFootprint), stones);
+    }
+    emerged = stones.cover * (1.0 - smoothstep(0.08, 0.2 + 0.7 * cliffy, depth + 0.15 * silt));
+    bed = mix(bed, vec3(0.05, 0.052, 0.04), cliffy);
+    bed *= (1.0 + 0.5 * silt * (1.0 - smoothstep(0.5, 1.8, depth))) * stones.tint * mix(0.6, 1.0, stones.sunlit);
+  }
+  bed = mix(vec3(0.4, 0.35, 0.25), bed, rocky);
+  float foam = 0.0;
+  if (sea > 0.0) {
+    // Fond marin : herbiers sombres et bancs de sable clairs, sous un mètre d'eau
+    if (depth < 14.0) {
+      float meadow = vegetationNoise(p.xz, vec2(-61.3, 18.2), 5, 10, 0.65, depthFootprint);
+      bed *= 1.0 + sea * smoothstep(0.8, 2.5, depth) * (1.0 - smoothstep(8.0, 14.0, depth)) * (0.25 * meadow - 0.6 * smoothstep(0.05, 0.3, meadow));
+    }
+    if (depth < 4.0) {
+      const float e = 8.0;
+      float coarse = min(octaves, 8.0);
+      float h = terrain(p.xz, fields, coarse);
+      vec2 uphill = (vec2(terrain(p.xz + vec2(e, 0.0), fields, coarse), terrain(p.xz + vec2(0.0, e), fields, coarse)) - h) / e;
+      foam = sea * (1.0 - smoothstep(2.0, 4.0, depth)) * surf(p.xz, -depth, uphill, cliffy, sqrt(footprint * depthFootprint)).foam;
+    }
+  }
   vec3 below = bed * light * absorption + vec3(0.008, 0.03, 0.04) * light * (1.0 - absorption);
+  vec3 col = mix(mix(below, reflection, fresnel) + specular, bed * light, emerged);
+  return mix(col, vec3(0.75) * light, foam * 0.85);
+}
 
-  // Écume des côtes marines sur les premiers décimètres de profondeur, en traînées, effacée sous la taille d'un pixel
-  float foamNoise = gradientNoise3(rockSpace(p, 4) + 0.71, uRockCell[4]);
-  float foam = sea * (1.0 - smoothstep(0.0, 0.7, depth)) * mix(0.35, smoothstep(-0.1, 0.5, foamNoise), rockFade(4, t * lodPixelAngle));
-
-  vec3 col = mix(below, reflection, fresnel) + specular;
-  return mix(col, vec3(0.75) * light, foam * 0.8);
+// Pose sur col, vue du point p de la rive ou de l'eau d'un lac, les joncs que le rayon rd a traversés juste avant : des
+// tiges verticales, REED_STEMS par cellule de l'octave REED_OCTAVE du relief, par massifs. Plus fines que le
+// pixel, elles le couvrent en proportion ; elles s'effacent avant REED_DISTANCE
+vec3 addReeds(vec3 col, vec3 p, vec3 rd, float t) {
+  float base = p.y - uWater;
+  if (t >= REED_DISTANCE || base >= REED_HEIGHT || rd.y >= -0.01) return col;
+  Fields fields = fieldsAt(p.xz);
+  vec3 c = climate(fields.value);
+  float presence = (1.0 - seaCoast(c.x)) * (1.0 - smoothstep(0.1, 0.4, c.y)) * (1.0 - smoothstep(0.5 * REED_DISTANCE, REED_DISTANCE, t));
+  if (presence <= 0.0) return col;
+  // Du sommet des joncs à p : longueur horizontale parcourue, par tronçons dont le massif est évalué au milieu
+  float horizontal = max(length(rd.xz), 1e-4);
+  float drop = -rd.y / horizontal;
+  float reach = min((REED_HEIGHT - max(base, 0.0)) / drop, t * horizontal);
+  vec2 ahead = rd.xz / horizontal;
+  vec2 start = p.xz - ahead * reach;
+  float top = max(base, 0.0) + drop * reach;
+  mat2 jacobian;
+  vec2 q0 = octaveSpace(start, REED_OCTAVE, jacobian);
+  vec2 dir = jacobian * ahead;
+  float scale = length(dir);
+  dir /= scale;
+  vec2 side = vec2(-dir.y, dir.x);
+  float pixel = t * lodPixelAngle;
+  float stride = reach / float(REED_SECTIONS);
+  float open = 1.0;
+  vec3 stems = vec3(0.0);
+  for (int k = 0; k < REED_SECTIONS && open > 0.03; k++) {
+    float from = stride * float(k);
+    vec2 middle = start + ahead * (from + 0.5 * stride);
+    // Massifs espacés, les pieds dans l'eau ou juste au bord
+    float beds = presence * smoothstep(0.12, 0.3, vegetationNoise(middle, vec2(-52.3, -17.9), 6, 10, 0.8, 0.0));
+    if (beds <= 0.0) continue;
+    float ground = terrain(middle, fields, 10.0) - uWater;
+    beds *= smoothstep(-0.8, -0.4, ground) * (1.0 - smoothstep(0.1, 0.35, ground));
+    if (beds <= 0.0) continue;
+    // Cellules traversées, une à une
+    vec2 q = q0 + dir * from * scale;
+    vec2 cell = floor(q);
+    vec2 stepDir = sign(dir);
+    vec2 rate = 1.0 / max(abs(dir), 1e-4);
+    vec2 next = (stepDir * (cell - q) + 0.5 * stepDir + 0.5) * rate;
+    float traveled = 0.0;
+    for (int i = 0; i < REED_CELLS && traveled < stride * scale; i++) {
+      vec4 bits = randomBytes(hashBits(uvec2(ivec2(cell)) + uOctCell[REED_OCTAVE] + 31337u));
+      for (int j = 0; j < REED_STEMS; j++) {
+        vec4 stem = fract(bits * (1.0 + 6.0 * float(j)) + 0.37 * float(j));
+        if (stem.w > beds) continue;
+        vec2 foot = cell + stem.xy - q0;
+        float along = dot(foot, dir);
+        // Hauteur relative du rayon au passage de la tige, qui se courbe vers sa pointe
+        float height = REED_HEIGHT * (0.5 + 0.5 * stem.z);
+        float level = (top - drop * along / scale) / height;
+        if (level >= 1.0 || level * height < ground) continue;
+        vec2 lean = (stem.yz - 0.5) * 1.6 * level * level;
+        float width = REED_WIDTH * (1.0 - 0.8 * level);
+        float gap = abs(dot(foot + lean, side)) / scale;
+        float cover = clamp((width - gap) / pixel + 0.5, 0.0, 1.0) * min(2.0 * width / pixel, 1.0);
+        vec3 tone = mix(vec3(0.05, 0.065, 0.025), mix(vec3(0.13, 0.16, 0.05), vec3(0.2, 0.175, 0.08), stem.x * stem.x * stem.x), level);
+        stems += open * cover * tone;
+        open *= 1.0 - cover;
+      }
+      if (next.x < next.y) {
+        traveled = next.x;
+        next.x += rate.x;
+        cell.x += stepDir.x;
+      } else {
+        traveled = next.y;
+        next.y += rate.y;
+        cell.y += stepDir.y;
+      }
+    }
+  }
+  if (open >= 1.0) return col;
+  float shadow = softShadow(p + vec3(0.0, 0.5, 0.0), uSunDir, t, 12, fields);
+  return col * open + stems * (0.6 * sunCol * SUN_IRRADIANCE * shadow + 0.8 * skyIrradiance(uWater, vec3(0.0, 1.0, 0.0)));
 }
 
 // Courbe de tons ACES (approximation de Narkowicz)

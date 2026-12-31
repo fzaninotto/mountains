@@ -135,10 +135,10 @@ const float CLIFF_FRONT_MARGIN = 3.0;
 // de l'eau, ce qui découpe criques et caps au lieu de suivre fidèlement le trait de côte.
 // Renvoie le relèvement et son gradient. Au large de la paroi, front donne pour la distance au relief
 // (surfaceDistance) la distance horizontale approchée à son pied, l'altitude de son sommet et sa plus forte pente ;
-// ailleurs, front.x est infini
+// ailleurs, front.x est infini, et front.y aussi, sauf sur la paroi même
 vec3 cliffLift(vec2 x, vec3 coarse, float cliff, out vec3 front) {
   float h = coarse.x;
-  front = vec3(1e9, 0.0, 0.0);
+  front = vec3(1e9, 1e9, 0.0);
   if (cliff <= 0.0) return vec3(0.0);
   float lowestFoot = uWater + 0.5;
   // Les distances horizontales deviennent des dénivelés du terrain d'origine en les multipliant par sa pente
@@ -164,11 +164,19 @@ vec3 cliffLift(vec2 x, vec3 coarse, float cliff, out vec3 front) {
   // Gradient de h - foot : la marche avance perpendiculairement à lui, d'autant plus vite qu'il est grand
   vec2 closing = coarse.yz - 0.5 * CLIFF_SETBACK * slope * notches.yz;
   float faceSlope = 1.5 * height / rise * length(closing) + length(heightGrad);
+  front.y = foot + rise + cliff * height;
   if (h <= foot) front = vec3((foot - h) / max(length(closing), CLIFF_MIN_SLOPE), foot + rise + cliff * height, cliff * faceSlope);
   // Sous le pied (donc sous le plus bas), s = 0 : pas de relèvement, comme côté CPU
   float s = clamp((h - foot) / rise, 0.0, 1.0);
   float ramp = s * s * (3.0 - 2.0 * s);
   return cliff * vec3(height * ramp, height * 6.0 * s * (1.0 - s) / rise * closing + ramp * heightGrad);
+}
+
+// Hauteur (m) du relèvement complet de cliffLift() en x, quasi nulle dans les criques basses
+float cliffHeight(vec2 x, float cliff) {
+  float tall = smoothstep(-0.5, 0.5, octaveNoise(x, CLIFF_HEIGHT_OCTAVE, vec2(3.7, -1.3)).x);
+  float cove = smoothstep(-0.6, 0.2, octaveNoise(x, CLIFF_COVE_OCTAVE, vec2(-2.3, 5.9)).x);
+  return cliff * CLIFF_HEIGHT * (0.2 + tall) * cove;
 }
 
 // Maximum adouci sur une largeur k

@@ -161,6 +161,8 @@ float terrainHeight(vec2 x, vec3 c, float octaves, float aboveDunes, out vec2 sl
   // Le gradient des grandes formes prend la direction de la pente complète, à peine différente près des côtes
   vec2 coarseGrad = slope * (wallSlope / max(length(slope), 1e-6));
   vec3 cliff = cliffLift(x, vec3(coarseHeight, coarseGrad), c.z, cliffFront);
+  // Sur la paroi, son sommet porte aussi le petit détail
+  if (cliffFront.x >= 1e9) cliffFront.y += h - coarseHeight;
   h += cliff.x;
   slope += cliff.yz;
   wallSlope = max(wallSlope, length(cliff.yz));
@@ -225,6 +227,9 @@ float surfaceDistance(vec3 p, float t, Fields fields, out vec3 cover) {
   cover.y = wall;
   if (wall <= 0.0) return dy;
   float e = mix(dy, dy / sqrt(1.0 + dot(slope, slope)), wall);
+  // Au-dessus du sommet d'une falaise, la surface la plus proche est son bord, et non la paroi prolongée : un rayon
+  // d'ombre qui le survole passerait pour l'effleurer, aux seuls points où un pas tombe dans la largeur de la paroi
+  e = max(e, min(dy, p.y - cliffFront.y));
   if (e >= ROCK_CARVE_MAX) return e;
   // Empreinte doublée : les parois sont souvent vues de biais, où un pixel couvre bien plus de roche, et leurs cassures
   // sont plus fines que leurs blocs

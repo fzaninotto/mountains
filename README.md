@@ -96,14 +96,20 @@ Chaque push sur `main` est testé, construit et publié sur la branche `gh-pages
     matériaux (neige, herbe, roche).
 26. **Cavité** obtenue par différence entre deux LOD : creux et bosses pilotent l'occlusion, la neige et la
     végétation.
-27. **Texturage procédural** : strates de roche inclinées, lichens, herbe, forêt en massifs aux lisières découpées,
+27. **Texturage procédural** : strates de roche inclinées, lichens,
     pierres d'éboulis (polyèdres sur sept échelles tournées, en plaques et en coulées), neige dépendant de l'exposition.
-28. **Micro-relief en normal perturbation seulement** : rides de sable, touffes, sastrugi et éboulis inclinent la
+28. **Micro-relief en normal perturbation seulement** : rides de sable, sastrugi et éboulis inclinent la
     normale sans toucher à la géométrie.
+    **Végétation dans l'ombrage seul** : arbres, buissons et touffes sont des ellipsoïdes déchiquetés semés par cellules
+    sur cinq tailles, que le rayon de vue puis celui du soleil coupent exactement ; ils se cachent et s'ombrent entre eux
+    sans allonger la marche, et se fondent au loin dans leur teinte moyenne. Le gazon est un court relief parcouru sur
+    quelques pas. Le climat ne règle que les densités.
 29. **Éclairage ambiant** : irradiance du ciel échantillonnée selon quelques directions pondérées, plus la lumière
     renvoyée par le sol et les versants d'en face.
-30. **Eau** : Fresnel, rayons réfléchis re-marchés avec un budget réduit, reflet du soleil en GGX élargi avec la
-    distance, absorption selon la profondeur (le rouge disparaît en premier), écume sur les côtes marines.
+30. **Eau** : Fresnel, rayons réfléchis re-marchés avec un budget réduit, reflet du soleil en GGX, absorption
+    selon la profondeur (le rouge disparaît en premier). La pente des vagues plus fines qu'un pixel devient de la
+    rugosité, qui brouille le reflet au loin ; il n'est alors plus marché. Houle en mer, lignes de déferlement qui
+    suivent la rive et dernière vague qui monte en langues sur le sable ; grève et joncs au bord des lacs.
 
 ### Atmosphère (`atmosphere.glsl`)
 

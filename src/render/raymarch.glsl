@@ -69,6 +69,8 @@ float marchStride(vec3 dir, vec3 cover) {
 }
 // Valeur de uStep pour laquelle ces pas sont donnés
 const float STEP_REF = 0.4;
+// Pas minimal d'un rayon réfléchi, relatif à la distance parcourue
+const float REFLECTION_STRIDE = 0.04;
 // Affinage de l'impact : nombre maximal d'évaluations, et écart accepté, relatif à la précision visée. Au pied d'une
 // paroi, un pas trop long finit loin sous la surface : un affinage inachevé y dessinerait des bandes
 const int IMPACT_STEPS = 12;
@@ -85,6 +87,8 @@ float fieldsReach(float t) {
 // Distance le long du rayon jusqu'au terrain, ou -1 s'il n'est pas touché avant tmax. Le rayon suit la courbure :
 // elle ne fait que l'éloigner du relief, les pas calculés sans elle restent sûrs.
 // tOffset : distance déjà parcourue depuis la caméra (rayons réfléchis), qui fixe le niveau de détail.
+// Un rayon réfléchi (tOffset > 0) part de l'eau : le fond marin, quoique plus proche que la précision d'impact, n'est pas
+// touché ; la rive l'est dès qu'elle émerge.
 // lodScale grossit ce niveau de détail et maxSteps borne le nombre de pas (reflets moins coûteux)
 float march(vec3 ro, vec3 rd, float tmin, float tmax, float tOffset, float lodScale, int maxSteps) {
   float t = tmin;
@@ -130,7 +134,9 @@ float march(vec3 ro, vec3 rd, float tmin, float tmax, float tOffset, float lodSc
       relaxed = false;
       continue;
     }
-    if (dy < eps) {
+    if (dy < eps && (tOffset == 0.0 || p.y - dy >= uWater)) {
+      // Le pas précédent était déjà au ras du fond marin : rien à affiner
+      if (tOffset > 0.0 && dyPrev < epsPrev) return t;
       // Affine l'impact entre le pas précédent et celui-ci par fausse position, jusqu'à une dernière interpolation sans
       // évaluation. Rendre far laisserait l'impact sous les pentes raides, qui se feraient alors de l'ombre en mouchetis
       float near = tPrev, far = t, above = dyPrev - epsPrev, below = dy - eps;
@@ -156,8 +162,10 @@ float march(vec3 ro, vec3 rd, float tmin, float tmax, float tOffset, float lodSc
       }
       return mix(near, far, clamp(above / max(above - below, 1e-6), 0.0, 1.0));
     }
-    float stepLen = max(r * omega, eps);
-    relaxed = r * omega > eps && omega > 1.0;
+    // Un reflet rasant avance d'au moins une part de sa distance : au ras de l'eau, il épuiserait ses pas avant la rive
+    float least = tOffset > 0.0 ? max(eps, REFLECTION_STRIDE * t) : eps;
+    float stepLen = max(r * omega, least);
+    relaxed = r * omega > least && omega > 1.0;
     tPrev = t;
     rPrev = r;
     epsPrev = eps;

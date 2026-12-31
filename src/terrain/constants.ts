@@ -148,6 +148,22 @@ export const STONE_RADIUS = [0.15, 0.45];
 /** Octave du relief dont chaque cellule (23 m) porte une coulée de pierres ou de terre dans la pente. */
 export const STONE_SLIDE_OCTAVE = 8;
 
+// ---------- Végétation ----------
+
+/**
+ * Arbres, jeunes arbres, buissons et touffes de deux tailles : octave du relief dont les cellules, divisées par un facteur entier, en
+ * portent une au plus (cellules de 7,8 m, 5,9 m, 2,9 m, 73 et 37 cm).
+ */
+export const PLANT_OCTAVES = [8, 10, 11, 13, 14];
+export const PLANT_SCALES = [3, 1, 1, 1, 1];
+/** Nombre de cellules que survole au plus, entre le sommet des plantes et le sol, le rayon de vue, puis celui du soleil. */
+export const PLANT_REACH = [3, 2];
+/** Gazon, dans l'ombrage : octaves du relief (1,5 m à 2 cm) dont la somme donne la hauteur des brins, et leurs poids. */
+export const MEADOW_OCTAVES = [12, 14, 16, 17, 18];
+export const MEADOW_WEIGHTS = [0.2, 0.2, 0.35, 0.33, 0.3];
+/** Distance horizontale que parcourt au plus le rayon de vue dans le gazon, relative à la hauteur de l'herbe. */
+export const MEADOW_REACH = 2.5;
+
 // ---------- Dunes ----------
 
 /**
@@ -226,6 +242,39 @@ export const ERG_LEE_NORMAL = [0.88, 0.95];
 /** Pentes du relief entre lesquelles les dunes fondent en une nappe de sable. Plus serrées, une grande dune y ferait un mur. */
 export const DUNE_CONTACT_SLOPE = [0, 0.45];
 
+// ---------- Eau ----------
+
+/** Octaves du relief (23 m à 73 cm) dont les bruits font le clapot, et pente quadratique moyenne de chacune. */
+export const WAVE_OCTAVES = [8, 13];
+export const WAVE_SLOPE = 0.026;
+/** Pente quadratique moyenne des rides trop fines pour être dessinées. */
+export const WAVE_CAPILLARY = 0.025;
+/** Houle du large : octave du relief (cellules de 94 m), vagues par cellule (longueur d'onde : 59 m) et pente. */
+export const SWELL_OCTAVE = 6;
+export const SWELL_PER_CELL = 1.6;
+export const SWELL_SLOPE = 0.014;
+/** Largeurs de pixel (m) entre lesquelles le reflet du relief se perd dans celui du ciel. */
+export const MIRROR_FOOTPRINT = [7, 14];
+/** Déferlement : distance (m) entre deux lignes d'écume, et largeur (m) de la zone sur une côte face à la houle. */
+export const SURF_SPACING = 13;
+export const SURF_WIDTH = 55;
+/** Longueur moyenne (m) dont la dernière vague monte sur le sable, sur une côte face à la houle. */
+export const RUNUP = 8;
+/** Octave du relief des plus gros galets des plages (cellules de 37 cm) ; deux autres tailles suivent. */
+export const BEACH_STONE_OCTAVE = 14;
+
+/**
+ * Joncs des rives de lac : octave du relief dont chaque cellule (37 cm) porte REED_STEMS tiges, hauteur et demi-largeur au
+ * pied (m), et distance (m) où ils ont disparu. Le rayon les cherche dans REED_SECTIONS tronçons de REED_CELLS cellules au plus.
+ */
+export const REED_OCTAVE = 14;
+export const REED_STEMS = 4;
+export const REED_HEIGHT = 1.4;
+export const REED_WIDTH = 0.014;
+export const REED_DISTANCE = 180;
+export const REED_SECTIONS = 6;
+export const REED_CELLS = 16;
+
 // ---------- Terre ----------
 
 /**
@@ -239,11 +288,19 @@ export const EARTH_RADIUS = (6371000 * 7) / 6;
 const GLSL_INTS: Record<string, number> = {
   CLIFF_HEIGHT_OCTAVE,
   CLIFF_COVE_OCTAVE,
+  SWELL_OCTAVE,
+  REED_OCTAVE,
+  BEACH_STONE_OCTAVE,
+  REED_STEMS,
+  REED_SECTIONS,
+  REED_CELLS,
   CLIFF_JITTER_OCTAVE_FINE: CLIFF_JITTER_OCTAVES[1],
   CLIFF_JITTER_OCTAVE: CLIFF_JITTER_OCTAVES[0],
   ERG_RIPPLE_OCTAVE,
   ERG_COARSE_RIPPLE_OCTAVE,
   ERG_STREAK_OCTAVE,
+  WAVE_FIRST_OCTAVE: WAVE_OCTAVES[0],
+  WAVE_LAST_OCTAVE: WAVE_OCTAVES[1],
   GROUND_FIRST_OCTAVE: GROUND_OCTAVES[0],
   GROUND_LAST_OCTAVE: GROUND_OCTAVES[1],
   STONE_OCTAVE,
@@ -298,6 +355,12 @@ const GLSL_FLOATS: Record<string, number | readonly number[]> = {
   GROUND_RELIEF,
   STONE_DENSITY,
   STONE_RADIUS,
+  PLANT_OCTAVES,
+  PLANT_SCALES,
+  PLANT_REACH,
+  MEADOW_OCTAVES,
+  MEADOW_WEIGHTS,
+  MEADOW_REACH,
   DUNE_HEIGHTS: DUNE_LAYERS.map((layer) => layer.height),
   DUNE_SHARE: DUNE_LAYERS.map((layer) => layer.share),
   DUNE_MAX_HEIGHT,
@@ -327,6 +390,17 @@ const GLSL_FLOATS: Record<string, number | readonly number[]> = {
   ERG_RIPPLE_TURN,
   ERG_LEE_NORMAL,
   DUNE_CONTACT_SLOPE,
+  WAVE_SLOPE,
+  WAVE_CAPILLARY,
+  SWELL_PER_CELL,
+  SWELL_SLOPE,
+  MIRROR_FOOTPRINT,
+  SURF_SPACING,
+  SURF_WIDTH,
+  RUNUP,
+  REED_HEIGHT,
+  REED_WIDTH,
+  REED_DISTANCE,
   EARTH_RADIUS,
 };
 

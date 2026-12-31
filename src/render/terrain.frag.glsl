@@ -59,12 +59,27 @@ void main() {
   int shadowSteps = uPreview > 0.5 ? 12 : SHADOW_STEPS;
   float shaded = shadowedLength(rd);
   vec3 col;
-  if (t > 0.0) {
-    vec3 p = rayPoint(ro, rd, t);
-    col = applyFog(shadeTerrain(p, t, shadowSteps), ro, p, shaded);
-  } else if (tWater > 0.0) {
-    vec3 p = rayPoint(ro, rd, tWater);
-    col = applyFog(shadeWater(p, rayDir(rd, tWater), tWater), ro, p, shaded);
+  bool wet = t <= 0.0 && tWater > 0.0;
+  if (t > 0.0 || wet) {
+    float seen = wet ? tWater : t;
+    vec3 p = rayPoint(ro, rd, seen);
+    // Le relief vu directement ou dans l'eau est ombré par le même appel : dupliqué, il ralentirait tout le shader
+    vec3 ground = p, down = rd;
+    float travelled = seen, share = 1.0;
+    WaterSurface water;
+    if (wet) {
+      down = rayDir(rd, tWater);
+      water = waterSurface(p, down, tWater);
+      share = traceReflection(p, tWater, water.reflected, ground, travelled);
+      shadowSteps = uPreview > 0.5 ? 0 : 24;
+    }
+    col = share > 0.0 ? shadeTerrain(ground, travelled, shadowSteps, !wet) : vec3(0.0);
+    if (wet) {
+      vec3 reflection = sky(water.reflected, 0.0);
+      if (share > 0.0) reflection = mix(reflection, applyFog(col, p, ground, 0.0), share);
+      col = shadeWater(p, down, tWater, water, reflection);
+    }
+    col = applyFog(addReeds(col, p, rd, seen), ro, p, shaded);
   } else col = sky(rd, shaded);
 
   float mu = max(dot(rd, uSunDir), 0.0);
