@@ -36,12 +36,14 @@ float rayGrazesLevel(vec3 ro, vec3 rd, float y) {
 // ---------- Raymarching ----------
 
 // Sur-relaxation des pas de march() : on avance de OMEGA fois la distance sûre, avec repli si on a trop avancé.
-// Au-delà, les pas à refaire coûtent plus que l'avance gagnée
+// Au-delà, les pas à refaire coûtent plus que l'avance gagnée. Hors des plaines, seuls les rayons réfléchis en profitent : un
+// rayon de la caméra part déjà près du relief (cone.frag.glsl), où un pas allongé enjamberait un sommet étroit
 const float OMEGA = 1.4;
 
 // Pas relatif à l'écart vertical : là où les pentes sont bornées par maxSlope, un rayon de direction dir (vers le haut :
 // dir.y > 0) ne peut toucher le sol avant 1 / (maxSlope * |dir.xz| - dir.y) fois cet écart. Les rares pentes plus fortes
-// sont rattrapées par le repli de march(). longest borne le pas des rayons qui montent aussi vite que le sol
+// peuvent être entamées d'un pas : march() revient alors en arrière en affinant l'impact. longest borne le pas des
+// rayons qui montent aussi vite que le sol
 float slopeStride(vec3 dir, float maxSlope, float longest) {
   return 1.0 / max(maxSlope * length(dir.xz) - dir.y, 1.0 / longest);
 }
@@ -108,7 +110,8 @@ float march(vec3 ro, vec3 rd, float tmin, float tmax, float tOffset, float lodSc
   float dyPrev = 0.0;
   float omega = OMEGA;
   bool relaxed = false;
-  Fields fields = fieldsAt(rayPoint(ro, rd, t).xz);
+  // Tout près de la caméra, un même développement pour tous les pixels : leur départ varie d'un bloc du cône à l'autre
+  Fields fields = fieldsAt(t < 20.0 ? ro.xz : rayPoint(ro, rd, t).xz);
   for (int i = 0; i < 1500; i++) {
     if (i >= maxSteps) break;
     // Le dernier pas peut enjamber tmax (la surface de l'eau) : on teste encore le terrain exactement à tmax
@@ -165,8 +168,9 @@ float march(vec3 ro, vec3 rd, float tmin, float tmax, float tOffset, float lodSc
     }
     // Un reflet rasant avance d'au moins une part de sa distance : au ras de l'eau, il épuiserait ses pas avant la rive
     float least = tOffset > 0.0 ? max(eps, REFLECTION_STRIDE * t) : eps;
-    float stepLen = max(r * omega, least);
-    relaxed = r * omega > least && omega > 1.0;
+    float pace = tOffset > 0.0 ? omega : mix(1.0, omega, cover.z);
+    float stepLen = max(r * pace, least);
+    relaxed = r * pace > least && pace > 1.0;
     tPrev = t;
     rPrev = r;
     epsPrev = eps;

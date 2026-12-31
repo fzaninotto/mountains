@@ -6,6 +6,9 @@ import climateSource from './climate.glsl?raw';
 import rockSource from './rock.glsl?raw';
 import heightSource from './height.glsl?raw';
 import raymarchSource from './raymarch.glsl?raw';
+import cameraSource from './camera.glsl?raw';
+import coneSource from './cone.frag.glsl?raw';
+import marchSource from './march.frag.glsl?raw';
 import atmosphereSource from './atmosphere.glsl?raw';
 import cloudsSource from './clouds.glsl?raw';
 import shadingSource from './shading.glsl?raw';
@@ -13,7 +16,7 @@ import mainSource from './terrain.frag.glsl?raw';
 import probeSource from './probe.frag.glsl?raw';
 import { params, sunDirection } from '../params';
 import type { View } from '../camera';
-import { glslConstants } from '../terrain/constants';
+import { BLOCK_SIZE, glslConstants } from '../terrain/constants';
 import { biomes, desertBias, maxTerrainHeight, mountainBias } from '../terrain/biomes';
 import { duneScales, fieldOrigins, octaveOrigins, rockOrigins, type Origins } from '../terrain/origins';
 
@@ -25,19 +28,29 @@ export interface Target {
   height: number;
 }
 
-// Le shader de terrain est assemblé à partir de modules, précédés des constantes générées depuis
-// terrain/constants.ts ; celui des sondes reprend le relief avec un autre main()
+// Les shaders sont assemblés à partir de modules, précédés des constantes générées depuis terrain/constants.ts. Le relief
+// est commun aux trois passes de l'image (voir camera.glsl) et aux sondes ; seul le main() change
 const HEADER = ['#version 300 es', 'precision highp float;', 'precision highp int;', glslConstants()];
-const RELIEF = [uniformsSource, noiseSource, climateSource, rockSource, heightSource];
-const TERRAIN_SOURCE = [...HEADER, ...RELIEF, raymarchSource, atmosphereSource, cloudsSource, shadingSource, mainSource].join('\n');
-const PROBE_SOURCE = [...HEADER, ...RELIEF, probeSource].join('\n');
+const RELIEF = [...HEADER, uniformsSource, noiseSource, climateSource, rockSource, heightSource];
+const RAYS = [...RELIEF, raymarchSource, cameraSource];
+const CONE_SOURCE = [...RAYS, coneSource].join('\n');
+const MARCH_SOURCE = [...RAYS, marchSource].join('\n');
+const IMAGE_SOURCE = [...RAYS, atmosphereSource, cloudsSource, shadingSource, mainSource].join('\n');
+const PROBE_SOURCE = [...RELIEF, probeSource].join('\n');
+
+/**
+ * Hauteur (px) des textures de distances, multiple de BLOCK_SIZE. Une bande plus haute est calculée en plusieurs fois :
+ * la mémoire ne dépend ainsi que de la largeur de l'image. Assez grande pour que l'aperçu et les bandes de l'image nette
+ * soient calculés d'un coup : chaque passe attend les pixels les plus lents de la précédente.
+ */
+const BAND_ROWS = 1024;
 
 const TERRAIN_UNIFORMS = [
   'uResolution', 'uCamY', 'uCamRot', 'uFocal', 'uJitter', 'uSunVisible', 'uSunShadow',
   'uSunDir', 'uScale', 'uBiomeScale', 'uMountainBias', 'uDesertBias', 'uDetail', 'uStep', 'uWater', 'uVegetation',
   'uSnow', 'uFog', 'uClouds', 'uExposure', 'uPreview', 'uLodHeight', 'uBiomes', 'uMaxH',
   'uOctFrac', 'uOctCell', 'uFieldFrac', 'uFieldCell', 'uRockFrac', 'uRockCell', 'uRockRot', 'uDuneScale',
-  'uAhead', 'uRelative',
+  'uBandStart', 'uAhead', 'uRelative',
 ] as const;
 
 /** Point sondé sur le GPU. */
@@ -85,7 +98,7 @@ function halton(index: number, base: number): number {
 }
 
 /** Étapes de Renderer.create(), dans l'ordre. */
-export type LoadingStep = 'compile' | 'probes' | 'terrain';
+export type LoadingStep = 'compile' | 'probes' | 'cone' | 'march' | 'image';
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -118,17 +131,28 @@ function checkProgram(gl: WebGL2RenderingContext, program: WebGLProgram) {
 
 type TerrainUniforms = Record<(typeof TERRAIN_UNIFORMS)[number], WebGLUniformLocation | null>;
 
+/** Programme de calcul du relief ou de l'image, et ses uniformes (null pour ceux qu'il n'utilise pas). */
+interface Pass {
+  program: WebGLProgram;
+  uniforms: TerrainUniforms;
+}
+
 /**
- * Rendu WebGL2 : le terrain est calculé entièrement dans un shader plein écran (raymarching), dans des cibles
+ * Rendu WebGL2 : le terrain est calculé entièrement par des shaders plein écran (raymarching), dans des cibles
  * intermédiaires ensuite copiées à l'écran avec mise à l'échelle.
  */
 export class Renderer {
   /** Taille maximale d'une cible, pour l'export. */
   readonly maxSize: number;
-  private readonly uniforms: TerrainUniforms;
   private readonly sourceScale: WebGLUniformLocation | null;
-  private readonly probeUniforms: TerrainUniforms;
+  private readonly probePass: Pass;
+  private readonly conePass: Pass;
+  private readonly marchPass: Pass;
+  private readonly imagePass: Pass;
   private readonly probeTarget: Target;
+  /** Distances écrites par la passe cone (une par bloc) et par la passe march (une par pixel), sur la bande en cours. */
+  private blockDistances: Target;
+  private distances: Target;
   private fence: WebGLSync | null = null;
   private submittedAt = 0;
   /** Durée du dernier travail GPU terminé (ms), voir gpuIdle(). */
@@ -142,7 +166,7 @@ export class Renderer {
     const gl = canvas.getContext('webgl2', { antialias: false, depth: false });
     if (!gl) throw new Error('WebGL2 non disponible');
     onStep('compile');
-    const programs = [TERRAIN_SOURCE, blitSource, PROBE_SOURCE].map((source) => startProgram(gl, source));
+    const programs = [blitSource, PROBE_SOURCE, CONE_SOURCE, MARCH_SOURCE, IMAGE_SOURCE].map((source) => startProgram(gl, source));
     await nextPaint();
     // Lire l'état d'un programme inachevé bloquerait la page : on attend que le navigateur annonce la fin
     const parallel = gl.getExtension('KHR_parallel_shader_compile');
@@ -150,39 +174,49 @@ export class Renderer {
       while (!programs.every((p) => gl.getProgramParameter(p, parallel.COMPLETION_STATUS_KHR))) await delay(20);
     }
     programs.forEach((program) => checkProgram(gl, program));
-    const [terrain, blit, probe] = programs;
-    const renderer = new Renderer(gl, terrain, blit, probe);
+    const [blit, ...passes] = programs;
+    const renderer = new Renderer(gl, blit, passes);
     // Certains pilotes (Metal) n'achèvent la compilation qu'au premier dessin, et toute la page se fige pendant ce temps,
     // animations comprises : l'étape doit être affichée avant
-    onStep('probes');
-    await nextPaint();
-    await renderer.warmUp(probe);
-    onStep('terrain');
-    await nextPaint();
-    await renderer.warmUp(terrain);
+    const { probePass, conePass, marchPass, imagePass, probeTarget, blockDistances, distances } = renderer;
+    const steps = [
+      ['probes', probePass, probeTarget],
+      ['cone', conePass, blockDistances],
+      ['march', marchPass, distances, blockDistances],
+      ['image', imagePass, probeTarget, distances],
+    ] as const;
+    for (const [step, pass, target, input] of steps) {
+      onStep(step);
+      await nextPaint();
+      await renderer.warmUp(pass, target, input);
+    }
     return renderer;
   }
 
   private constructor(
     private readonly gl: WebGL2RenderingContext,
-    private readonly terrainProgram: WebGLProgram,
     private readonly blitProgram: WebGLProgram,
-    private readonly probeProgram: WebGLProgram,
+    passes: WebGLProgram[],
   ) {
     this.maxSize = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_VIEWPORT_DIMS)[0]);
-    this.uniforms = this.uniformLocations(this.terrainProgram);
     this.sourceScale = gl.getUniformLocation(this.blitProgram, 'uSourceScale');
-    this.probeUniforms = this.uniformLocations(this.probeProgram);
-    this.probeTarget = this.ensureTarget(null, PROBE_VALUES, MAX_PROBES);
+    [this.probePass, this.conePass, this.marchPass, this.imagePass] = passes.map((program) => this.createPass(program));
+    this.probeTarget = this.createTarget(PROBE_VALUES, MAX_PROBES, gl.RGBA8);
+    this.blockDistances = this.createTarget(1, BAND_ROWS / BLOCK_SIZE, gl.R32UI);
+    this.distances = this.createTarget(BLOCK_SIZE, BAND_ROWS, gl.R32UI);
     // Le triangle plein écran est généré par gl_VertexID : aucun tampon, mais WebGL2 exige un VAO lié
     gl.bindVertexArray(gl.createVertexArray());
   }
 
-  /** Dessine un pixel avec ce programme et attend, sans bloquer, que le GPU l'ait fini. */
-  private async warmUp(program: WebGLProgram) {
+  /**
+   * Dessine un pixel avec ce programme et attend, sans bloquer, que le GPU l'ait fini. La cible est du format qu'il
+   * remplira ensuite : pour un autre, le pilote recommencerait la compilation.
+   */
+  private async warmUp({ program }: Pass, target: Target, input?: Target) {
     const gl = this.gl;
     gl.useProgram(program);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.probeTarget.framebuffer);
+    if (input) this.bindTexture(input);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
     gl.viewport(0, 0, 1, 1);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     this.markSubmitted();
@@ -192,22 +226,47 @@ export class Renderer {
   /** Renvoie une cible de la taille demandée, en réutilisant `target` si elle convient déjà. */
   ensureTarget(target: Target | null, width: number, height: number): Target {
     if (target && target.width === width && target.height === height) return target;
+    if (target) this.deleteTarget(target);
+    return this.createTarget(width, height, this.gl.RGBA8);
+  }
+
+  private deleteTarget(target: Target) {
+    this.gl.deleteTexture(target.texture);
+    this.gl.deleteFramebuffer(target.framebuffer);
+  }
+
+  private createTarget(width: number, height: number, format: GLenum): Target {
     const gl = this.gl;
-    if (target) {
-      gl.deleteTexture(target.texture);
-      gl.deleteFramebuffer(target.framebuffer);
-    }
     const texture = gl.createTexture();
+    // Une texture entière ne s'interpole pas : filtrée, elle se lirait comme vide
+    const filter = format === gl.RGBA8 ? gl.LINEAR : gl.NEAREST;
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, format, width, height);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     const framebuffer = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
     return { texture, framebuffer, width, height };
+  }
+
+  /**
+   * Élargit les textures de distances si l'image dépasse leur largeur. Elles ne rétrécissent pas : l'aperçu, l'image
+   * nette et l'export en utilisent tour à tour un coin.
+   */
+  private ensureDistances(width: number) {
+    if (width <= this.distances.width) return;
+    this.deleteTarget(this.blockDistances);
+    this.deleteTarget(this.distances);
+    this.blockDistances = this.createTarget(Math.ceil(width / BLOCK_SIZE), BAND_ROWS / BLOCK_SIZE, this.gl.R32UI);
+    this.distances = this.createTarget(width, BAND_ROWS, this.gl.R32UI);
+  }
+
+  private bindTexture(target: Target) {
+    this.gl.activeTexture(this.gl.TEXTURE0);
+    this.gl.bindTexture(this.gl.TEXTURE_2D, target.texture);
   }
 
   /**
@@ -231,24 +290,50 @@ export class Renderer {
     jitter: readonly [number, number] = [0, 0],
   ) {
     const gl = this.gl;
-    gl.useProgram(this.terrainProgram);
+    this.ensureDistances(width);
+    const { conePass, marchPass, imagePass, blockDistances, distances } = this;
+    for (const { program, uniforms: u } of [conePass, marchPass, imagePass]) {
+      gl.useProgram(program);
+      this.setWorldUniforms(u, view);
+      gl.uniform2f(u.uResolution, width, height);
+      gl.uniform1f(u.uCamY, view.camY);
+      gl.uniformMatrix3fv(u.uCamRot, false, view.rotation);
+      gl.uniform1f(u.uFocal, view.focal);
+      gl.uniform1f(u.uSunVisible, view.sunVisible);
+      gl.uniform2fv(u.uSunShadow, view.sunShadow);
+      gl.uniform1f(u.uPreview, preview ? 1 : 0);
+      gl.uniform1f(u.uLodHeight, lodHeight);
+      gl.uniform2f(u.uJitter, jitter[0], jitter[1]);
+    }
+    // Les bornes y0 et y1 sont quelconques : un bloc du cône qu'elles coupent est calculé pour chaque côté, à l'identique
+    for (let start = y0, end; start < y1; start = end) {
+      const firstBlock = Math.floor(start / BLOCK_SIZE);
+      end = Math.min(y1, firstBlock * BLOCK_SIZE + BAND_ROWS);
+      const blockRows = Math.ceil(end / BLOCK_SIZE) - firstBlock;
+      this.useBand(conePass, start, blockDistances);
+      gl.viewport(0, 0, Math.ceil(width / BLOCK_SIZE), blockRows);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      this.useBand(marchPass, start, distances);
+      this.bindTexture(blockDistances);
+      gl.viewport(0, 0, width, end - start);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      this.useBand(imagePass, start, target);
+      this.bindTexture(distances);
+      gl.viewport(0, 0, width, height);
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(0, start, width, end - start);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.disable(gl.SCISSOR_TEST);
+    }
+  }
+
+  private useBand({ program, uniforms }: Pass, start: number, target: Target) {
+    const gl = this.gl;
+    gl.useProgram(program);
+    gl.uniform1i(uniforms.uBandStart, start);
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
-    gl.viewport(0, 0, width, height);
-    gl.enable(gl.SCISSOR_TEST);
-    gl.scissor(0, y0, width, y1 - y0);
-    const u = this.uniforms;
-    this.setWorldUniforms(u, view);
-    gl.uniform2f(u.uResolution, width, height);
-    gl.uniform1f(u.uCamY, view.camY);
-    gl.uniformMatrix3fv(u.uCamRot, false, view.rotation);
-    gl.uniform1f(u.uFocal, view.focal);
-    gl.uniform1f(u.uSunVisible, view.sunVisible);
-    gl.uniform2fv(u.uSunShadow, view.sunShadow);
-    gl.uniform1f(u.uPreview, preview ? 1 : 0);
-    gl.uniform1f(u.uLodHeight, lodHeight);
-    gl.uniform2f(u.uJitter, jitter[0], jitter[1]);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.disable(gl.SCISSOR_TEST);
   }
 
   /**
@@ -258,8 +343,8 @@ export class Renderer {
   probe(requests: readonly ProbeRequest[]): Promise<ProbeResult[]> {
     if (requests.length > MAX_PROBES) throw new Error(`Au plus ${MAX_PROBES} sondes par lot`);
     const gl = this.gl;
-    const u = this.probeUniforms;
-    gl.useProgram(this.probeProgram);
+    const { program, uniforms: u } = this.probePass;
+    gl.useProgram(program);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.probeTarget.framebuffer);
     gl.viewport(0, 0, PROBE_VALUES, requests.length);
     gl.enable(gl.SCISSOR_TEST);
@@ -337,8 +422,7 @@ export class Renderer {
     gl.uniform2f(this.sourceScale, sourceWidth / source.width, sourceHeight / source.height);
     gl.bindFramebuffer(gl.FRAMEBUFFER, destination?.framebuffer ?? null);
     gl.viewport(0, 0, destination?.width ?? gl.drawingBufferWidth, destination?.height ?? gl.drawingBufferHeight);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, source.texture);
+    this.bindTexture(source);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.disable(gl.BLEND);
   }
@@ -387,13 +471,12 @@ export class Renderer {
     return pixels;
   }
 
-  private uniformLocations(program: WebGLProgram): TerrainUniforms {
-    return Object.fromEntries(
-      TERRAIN_UNIFORMS.map((name) => [name, this.gl.getUniformLocation(program, name)]),
-    ) as TerrainUniforms;
+  private createPass(program: WebGLProgram): Pass {
+    const locations = TERRAIN_UNIFORMS.map((name) => [name, this.gl.getUniformLocation(program, name)]);
+    return { program, uniforms: Object.fromEntries(locations) as TerrainUniforms };
   }
 
-  /** Réglages et origines des bruits, communs au terrain et aux sondes (un uniform absent est ignoré). */
+  /** Réglages et origines des bruits, communs aux passes de l'image et aux sondes (un uniform absent est ignoré). */
   private setWorldUniforms(u: TerrainUniforms, origins: Origins) {
     const gl = this.gl;
 

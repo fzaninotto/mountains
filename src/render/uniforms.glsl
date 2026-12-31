@@ -49,8 +49,6 @@ uniform mat3 uRockRot[ROCK_OCTAVES];
 // Facteurs d'échelle entiers des dunes (voir duneScales() dans src/terrain/origins.ts)
 uniform uint uDuneScale[DUNE_SCALE_COUNT];
 
-out vec4 outColor;
-
 // Rotation entre deux octaves successives
 const mat2 M2 = mat2(0.8, -0.6, 0.6, 0.8);
 // Distance maximale de rendu (m)

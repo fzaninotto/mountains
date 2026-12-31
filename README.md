@@ -71,10 +71,13 @@ Chaque push sur `main` est testé, construit et publié sur la branche `gh-pages
 ### Raymarching (`raymarch.glsl`)
 
 15. **Raymarching d'un champ de hauteur / d'une SDF**, pas proportionnel à l'écart vertical (`uStep`).
-16. **Sur-relaxation** (ω = 1,4) avec repli si deux sphères de sécurité ne se recouvrent plus (Keinert et al.).
-17. **Affinage de l'impact par dichotomie** (6 itérations).
+16. **Sur-relaxation** (ω = 1,4, en plaine et pour les reflets) avec repli si deux sphères de sécurité ne se recouvrent
+    plus (Keinert et al.).
+17. **Affinage de l'impact par fausse position** (12 évaluations au plus, 2 sur le sable).
 18. **Saut initial** jusqu'à l'altitude maximale du relief (`uMaxH`), et sortie anticipée quand le rayon remonte
-    au-dessus.
+    au-dessus. Puis **marche de cônes** (`cone.frag.glsl`) : un cône par bloc de 4 × 4 pixels avance tant qu'aucun de
+    ses rayons ne peut toucher le relief, et chaque pixel part de là. Il s'arrête assez loin du relief pour laisser au
+    pixel l'approche des crêtes.
 19. **Courbure terrestre** simulée en courbant le rayon (terme en t²/2R) plutôt que la Terre, avec intersection
     analytique de la sphère d'eau.
 20. **Ombres douces** à la Inigo Quilez (`min(k·h/t)`), avec un niveau de détail décroissant le long du rayon
@@ -149,7 +152,10 @@ Chaque push sur `main` est testé, construit et publié sur la branche `gh-pages
     avec `CONSTANT_ALPHA`.
 48. **Lecture GPU → CPU asynchrone (« sondes »)** : `readPixels` vers un PBO, `fenceSync` puis `getBufferSubData`,
     floats empaquetés bit à bit dans du RGBA8.
-49. **Assemblage modulaire des shaders**, constantes TypeScript injectées en tête du GLSL.
+49. **Assemblage modulaire des shaders**, constantes TypeScript injectées en tête du GLSL. L'image est calculée en
+    **trois passes** (`camera.glsl`) : distance libre par bloc, distance du relief par pixel, puis couleur. Séparée de
+    l'ombrage, la marche occupe moins de registres du GPU et va plus vite. Les distances passent d'une passe à l'autre
+    dans des textures entières (`R32UI`, flottants bit à bit), sans extension, hautes d'une bande et non de l'image.
 50. **Démarrage par étapes** (`Renderer.create`, `loading.ts`) : compilation parallèle (`KHR_parallel_shader_compile`), puis
     un dessin d'un pixel par programme, car certains pilotes n'achèvent la compilation qu'à ce moment, page figée. Les
     boucles bornées par `uZero`, toujours nul, ne sont pas déroulées : la compilation en est plus courte.
@@ -190,7 +196,8 @@ src/
     ├── renderer.ts  Programmes, cibles, envoi des uniformes, sondes ; assemble les shaders
     ├── uniforms.glsl, noise.glsl, climate.glsl, rock.glsl, height.glsl   Relief
     ├── raymarch.glsl, atmosphere.glsl, clouds.glsl, shading.glsl
-    ├── terrain.frag.glsl  main() du shader de terrain
+    ├── camera.glsl        Rayon de chaque pixel, distances transmises d'une passe à l'autre
+    ├── cone.frag.glsl, march.frag.glsl, terrain.frag.glsl  main() des trois passes de l'image
     ├── probe.frag.glsl    main() des sondes
     └── fullscreen.vert.glsl, blit.frag.glsl
 ```

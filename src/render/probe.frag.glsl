@@ -19,6 +19,8 @@ uniform vec2 uAhead;
 // 1 : uCamY est une hauteur au-dessus du sol (ou de l'eau), et non une altitude
 uniform float uRelative;
 
+out vec4 outColor;
+
 float ground(vec2 x) {
   vec3 c = climate(x);
   vec2 slope;

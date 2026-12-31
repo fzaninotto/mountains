@@ -1,6 +1,9 @@
-// ---------- Point d'entrée ----------
+// ---------- Passe image ----------
 // Assemblé par renderer.ts à la suite de : constantes générées, uniforms, noise, climate, rock, height,
-// raymarch, atmosphere, clouds et shading.
+// raymarch, camera, atmosphere, clouds et shading.
+// Couleur de chaque pixel, la distance du relief étant déjà connue.
+
+out vec4 outColor;
 
 // Éblouissement : voile large et halo serré autour du soleil, pondérés par uSunVisible
 const float GLARE_WIDE = 0.03;
@@ -22,9 +25,7 @@ const float DESERT_ADAPT = 0.25;
 const float GRAIN = 1.0 / 255.0;
 
 void main() {
-  vec2 fragCoord = gl_FragCoord.xy + uJitter;
-  pixelAngle = 2.0 / (uResolution.y * uFocal);
-  lodPixelAngle = 2.0 / (uLodHeight * uFocal);
+  setPixelAngles();
 
   vec3 here = climate(vec2(0.0));
   setAir(here.y);
@@ -45,22 +46,9 @@ void main() {
     * (1.0 - smoothstep(0.2, 0.5, uSunDir.y));
   exposure *= 1.0 + BACKLIGHT_ADAPT * backlit;
 
-  vec2 uv = (2.0 * fragCoord - uResolution) / uResolution.y;
-  vec3 rd = normalize(uCamRot * vec3(uv, uFocal));
-  vec3 ro = vec3(0.0, uCamY, 0.0);
-
-  // Le terrain n'est cherché que jusqu'à la surface de l'eau, sphérique : au-delà de l'horizon marin, le rayon passe
-  float tWater = rayToLevel(ro, rd, uWater);
-  // Un rayon qui passe à moins d'un pixel au-dessus de l'horizon marin y touche l'eau : sinon il ramperait au ras du
-  // fond marin jusqu'à épuiser ses pas
-  if (tWater < 0.0) tWater = rayGrazesLevel(ro, rd, uWater);
-  // Juste au-dessus de l'horizon, le rayon longe longtemps la mer avant d'atteindre les terres lointaines : il lui
-  // faut plus de pas qu'ailleurs
-  float t = march(ro, rd, 0.1, tWater > 0.0 ? tWater : TMAX, 0.0, 1.0, 1500);
-  // Un fond marin peu profond peut être « touché » juste avant la surface, à la précision d'impact près (des dizaines
-  // de mètres au loin) : c'est de l'eau. Un rayon qui épuise ses pas au-dessus de la mer, au-delà de l'horizon, voit
-  // le ciel. Bien au-dessus de l'eau, la question ne se pose pas
-  if (t > 0.0 && rayPoint(ro, rd, t).y < uWater + 100.0 + 0.01 * t && terrain(ro.xz + rd.xz * t, lod(t)) < uWater) t = -1.0;
+  vec3 ro = cameraPosition(), rd = cameraRay(gl_FragCoord.xy);
+  float tWater = waterDistance(ro, rd);
+  float t = previousDistance(ivec2(gl_FragCoord.xy) - ivec2(0, uBandStart));
 
   // En aperçu, ombres moins précises ; le relief (march, calcNormal) reste celui de l'image nette
   int shadowSteps = uPreview > 0.5 ? 12 : SHADOW_STEPS;
@@ -100,7 +88,7 @@ void main() {
   col += sunCol * uSunVisible * veiled * (GLARE_WIDE * pow(mu, 8.0) + GLARE_NARROW * pow(mu, 400.0));
 
   col = pow(aces(col * exposure), vec3(1.0 / 2.2));
-  vec2 p = fragCoord / uResolution - 0.5;
+  vec2 p = (gl_FragCoord.xy + uJitter) / uResolution - 0.5;
   col *= 1.0 - VIGNETTE * dot(p, p);
   // Grain fixe par pixel : identique d'une passe de lissage à l'autre, il survit à la moyenne
   col += (2.0 * hash(uvec2(gl_FragCoord.xy)) - 1.0) * GRAIN;

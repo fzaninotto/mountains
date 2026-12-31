@@ -366,9 +366,18 @@ export const CLOUD_HORIZON = 400000;
 /** Part du soleil direct arrêtée au cœur de l'ombre d'un cumulus, soleil bas puis haut. */
 export const CLOUD_SHADOW = [0.4, 0.85];
 
+// ---------- Passes de rendu ----------
+
+/**
+ * Côté (px) des blocs de pixels qui partagent une même marche grossière (render/cone.frag.glsl). Leur cône s'arrête
+ * d'autant plus loin du relief qu'ils sont grands : avec 8, l'image est 4 % plus lente.
+ */
+export const BLOCK_SIZE = 4;
+
 // ---------- Export vers le shader ----------
 
 const GLSL_INTS: Record<string, number> = {
+  BLOCK_SIZE,
   CLIFF_HEIGHT_OCTAVE,
   CLIFF_COVE_OCTAVE,
   SWELL_OCTAVE,
