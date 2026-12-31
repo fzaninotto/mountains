@@ -25,6 +25,8 @@ uniform float uWater;
 uniform float uVegetation;
 uniform float uSnow;
 uniform float uFog;
+// Abondance des nuages (0 : ciel pur, 1 : ciel chargé)
+uniform float uClouds;
 uniform float uExposure;
 // 1 pendant les déplacements : aperçu allégé (ombres et reflets réduits, relief inchangé)
 uniform float uPreview;

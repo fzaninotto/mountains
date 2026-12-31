@@ -18,10 +18,11 @@ export interface Params {
   water: number;
   vegetation: number;
   snow: number;
-  // Éclairage et caméra : soleil (degrés), densité de brume, exposition, champ de vision vertical (degrés)
+  // Éclairage et caméra : soleil (degrés), densité de brume, abondance des nuages (0 à 1), exposition, champ de vision vertical (degrés)
   sunElevation: number;
   sunAzimuth: number;
   fog: number;
+  clouds: number;
   exposure: number;
   fov: number;
   // Navigation et qualité : vitesse (m/s), cadence visée et résolution max en mouvement, densité de pixels
@@ -49,6 +50,7 @@ export const params: Params = {
   sunElevation: 12,
   sunAzimuth: 250,
   fog: 0.3,
+  clouds: 0.4,
   exposure: 1.1,
   fov: 55,
   speed: 300,

@@ -38,6 +38,7 @@ export function createGui(actions: Actions): GUI {
   look.add(params, 'sunElevation', -5, 90, 0.5).name('Hauteur du soleil').onChange(viewChanged);
   look.add(params, 'sunAzimuth', 0, 360, 1).name('Azimut du soleil').onChange(viewChanged);
   look.add(params, 'fog', 0, 4, 0.05).name('Brume').onChange(viewChanged);
+  look.add(params, 'clouds', 0, 1, 0.05).name('Nuages').onChange(viewChanged);
   look.add(params, 'exposure', 0.3, 3, 0.05).name('Exposition').onChange(viewChanged);
   look.add(params, 'fov', 20, 100, 1).name('Champ de vision').onChange(viewChanged);
 

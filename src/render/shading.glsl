@@ -1536,16 +1536,20 @@ vec3 shadeTerrain(vec3 p, float t, int shadowSteps, bool detailed) {
   vec3 n = s.normal;
   float dif = max(dot(n, uSunDir), 0.0) * s.sunlit;
   float shadow = dif > 0.0 ? softShadow(p + n * max(0.05, t * pixelAngle * 2.0), uSunDir, t, shadowSteps, fields) : 0.0;
+  vec3 sun = sunCol * SUN_IRRADIANCE * cloudShade(p, c);
   // Les creux reçoivent moins de ciel et de lumière renvoyée
   float occlusion = clamp(1.0 + 0.6 * s.cavity, 0.55, 1.0);
-  vec3 skyLight = skyIrradiance(p.y, n) * occlusion;
+  vec3 skyLevel;
+  vec3 skyLight = skyIrradiance(p.y, n, skyLevel) * occlusion;
+  // Le nuage qui cache le soleil diffuse vers le sol une partie de sa lumière
+  skyLight += (sunCol * SUN_IRRADIANCE - sun) * max(uSunDir.y, 0.0) * 0.3 * (0.5 + 0.5 * n.y) * occlusion;
   // Lumière renvoyée (albédo moyen d'environ 0,15) par le sol plat alentour, éclairé par le soleil et le ciel, et,
   // pour un versant tourné à l'opposé du soleil, par les versants d'en face qui reçoivent le soleil de face
-  vec3 ground = sunCol * SUN_IRRADIANCE * max(uSunDir.y, 0.0) + skyIrradiance(p.y, vec3(0.0, 1.0, 0.0));
+  vec3 ground = sun * max(uSunDir.y, 0.0) + skyLevel;
   vec3 antiSun = normalize(vec3(-uSunDir.x, 0.0, -uSunDir.z) + vec3(1e-4, 0.0, 0.0));
-  vec3 slopes = sunCol * SUN_IRRADIANCE * 0.8;
+  vec3 slopes = sun * 0.8;
   vec3 bounce = (ground * clamp(0.5 - 0.5 * n.y, 0.0, 1.0) + slopes * max(dot(n, antiSun), 0.0)) * 0.15 * occlusion;
-  vec3 light = albedo * (sunCol * SUN_IRRADIANCE * dif * shadow + skyLight + bounce);
+  vec3 light = albedo * (sun * dif * shadow + skyLight + bounce);
   vec3 rd = normalize(vec3(p.x, p.y - uCamY, p.z));
   if (s.snow > 0.0 && dif * shadow > 0.0) {
     // Éclat rasant de la neige tassée, vers le soleil
@@ -1553,7 +1557,7 @@ vec3 shadeTerrain(vec3 p, float t, int shadowSteps, bool detailed) {
     float cosView = max(dot(-rd, n), 0.05);
     float lobe = SNOW_GLOSS / (3.14159 * pow(nh * nh * (SNOW_GLOSS - 1.0) + 1.0, 2.0));
     float sheen = lobe * (0.02 + 0.98 * pow(1.0 - max(dot(normalize(uSunDir - rd), uSunDir), 0.0), 5.0)) / (4.0 * max(cosView, 0.2));
-    light += s.snow * sunCol * SUN_IRRADIANCE * dif * shadow * sheen;
+    light += s.snow * sun * dif * shadow * sheen;
   }
   if (s.gloss > 0.0) {
     float fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(-rd, s.coarse), 0.0), 5.0);
@@ -1683,18 +1687,20 @@ vec3 shadeWater(vec3 p, vec3 rd, float t, WaterSurface water, vec3 reflection) {
   // Au pied d'une falaise, l'ombre portée couvre la mer : elle est cherchée plus loin
   float shadow = preview ? 1.0 : softShadow(p, uSunDir, t, c.z > 0.0 ? 40 : 16, fields);
 
+  vec3 sun = sunCol * SUN_IRRADIANCE * cloudShade(p, c);
+
   // Reflet du soleil (GGX), d'autant plus diffus que les vagues ne sont plus résolues
   float a2 = 2.0 * variance;
   vec3 halfway = normalize(uSunDir - rd);
   float nh = max(dot(n, halfway), 0.0);
   float distribution = a2 / (3.14159 * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
   float sunFresnel = 0.02 + 0.98 * pow(1.0 - max(dot(halfway, -rd), 0.0), 5.0);
-  vec3 specular = sunCol * SUN_IRRADIANCE * shadow * distribution * sunFresnel / max(4.0 * cosView, 0.1);
+  vec3 specular = sun * shadow * distribution * sunFresnel / max(4.0 * cosView, 0.1);
 
   // Ce qu'on voit sous la surface : fond plus ou moins absorbé (le rouge disparaît le premier), puis la couleur
   // propre de l'eau profonde. Sable clair sur les côtes marines ; vase et gravier comme la grève dans les lacs et les
   // rivières, dont le bord peu profond, plus fin qu'un pixel au loin, ferait sinon un liseré clair
-  vec3 light = sunCol * SUN_IRRADIANCE * max(uSunDir.y, 0.0) * shadow + skyIrradiance(uWater, vec3(0.0, 1.0, 0.0));
+  vec3 light = sun * max(uSunDir.y, 0.0) * shadow + skyIrradiance(uWater);
   vec3 absorption = exp(-vec3(0.35, 0.09, 0.06) * depth * 1.6);
   vec3 bed = 0.62 * mix(STRAND_COLOR, STRAND_DRY_COLOR, c.y);
   float emerged = 0.0;
@@ -1703,10 +1709,10 @@ vec3 shadeWater(vec3 p, vec3 rd, float t, WaterSurface water, vec3 reflection) {
   if (rocky > 0.0 && depth < mix(1.8, 5.0, cliffy)) {
     // Pierres de la grève ou de l'éboulis, qui continuent sous l'eau et s'y espacent ; au bord, elles la percent
     Stones stones = Stones(0.0, vec2(0.0), 1.0, 1.0);
-    vec3 sun = vec3(normalize(uSunDir.xz + 1e-5), uSunDir.y / max(length(uSunDir.xz), 1e-3));
+    vec3 sunSlope = vec3(normalize(uSunDir.xz + 1e-5), uSunDir.y / max(length(uSunDir.xz), 1e-3));
     float silt = vegetationNoise(p.xz, vec2(33.8, -12.6), 8, 13, 0.75, depthFootprint);
     for (int i = cliffy > 0.0 ? 0 : 3; i < STONE_DENSITY.length(); i++) {
-      addStones(p.xz, STONE_OCTAVE + i, min(0.4 + silt + (i < 3 ? 0.9 : 0.45) * cliffy - mix(0.7, 0.3, cliffy) * depth + STONE_DENSITY[i], 1.0), 0.0, vec3(0.0, 1.0, 0.0), sun,
+      addStones(p.xz, STONE_OCTAVE + i, min(0.4 + silt + (i < 3 ? 0.9 : 0.45) * cliffy - mix(0.7, 0.3, cliffy) * depth + STONE_DENSITY[i], 1.0), 0.0, vec3(0.0, 1.0, 0.0), sunSlope,
         sqrt(footprint * depthFootprint), stones);
     }
     emerged = stones.cover * (1.0 - smoothstep(0.08, 0.2 + 0.7 * cliffy, depth + 0.15 * silt));
@@ -1808,8 +1814,8 @@ vec3 addReeds(vec3 col, vec3 p, vec3 rd, float t) {
     }
   }
   if (open >= 1.0) return col;
-  float shadow = softShadow(p + vec3(0.0, 0.5, 0.0), uSunDir, t, 12, fields);
-  return col * open + stems * (0.6 * sunCol * SUN_IRRADIANCE * shadow + 0.8 * skyIrradiance(uWater, vec3(0.0, 1.0, 0.0)));
+  float shadow = softShadow(p + vec3(0.0, 0.5, 0.0), uSunDir, t, 12, fields) * cloudShade(p, c);
+  return col * open + stems * (0.6 * sunCol * SUN_IRRADIANCE * shadow + 0.8 * skyIrradiance(uWater));
 }
 
 // Courbe de tons ACES (approximation de Narkowicz)

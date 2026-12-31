@@ -22,8 +22,26 @@ const float AEROSOL_ALBEDO = 0.3;
 // sur le relief dès qu'on baisse l'éclairement)
 const float SUN_IRRADIANCE = 2.6;
 const float SCATTER_INTENSITY = SUN_IRRADIANCE * 3.14159;
-// Part isotrope approchant la diffusion multiple (sans elle, le ciel à l'opposé du soleil serait trop sombre)
-const float MULTIPLE_SCATTERING = 0.15;
+// Part isotrope approchant la diffusion multiple (sans elle, le ciel à l'opposé du soleil serait trop sombre), soleil
+// bas puis haut : l'air reçoit alors bien plus de lumière du sol et du reste du ciel, qui pâlit
+const vec2 MULTIPLE_SCATTERING = vec2(0.15, 0.85);
+// Sinus de la hauteur du soleil entre lesquels on passe de l'un à l'autre (12° et 55°)
+const vec2 HIGH_SUN = vec2(0.208, 0.82);
+// Aérosols supplémentaires, relatifs à uFog, soleil haut : brassage de l'air par la chaleur, et poussières du désert
+const vec2 MIDDAY_HAZE = vec2(0.15, 0.4);
+
+// Extinction des aérosols au niveau de la mer (1/m) et diffusion multiple, sous le soleil et le climat du moment ;
+// calculées une fois par pixel dans main() par setAir()
+float haze;
+float multipleScattering;
+
+// aridity : poids du désert sous la caméra
+void setAir(float aridity) {
+  float high = smoothstep(HIGH_SUN.x, HIGH_SUN.y, uSunDir.y);
+  haze = uFog * (1.0 + high * (MIDDAY_HAZE.x + MIDDAY_HAZE.y * aridity));
+  // Le sable clair renvoie vers le ciel bien plus de lumière que les autres sols
+  multipleScattering = mix(MULTIPLE_SCATTERING.x, MULTIPLE_SCATTERING.y * (1.0 + 0.4 * aridity), high);
+}
 
 // Intégrale de la densité exp(-y/H) le long d'un rayon parti de l'altitude y, de pente verticale dy, sur t mètres
 float opticalLength(float y, float dy, float t, float scaleHeight) {
@@ -72,22 +90,22 @@ vec3 sunColor(vec3 sunDir, float airScale, vec2 ozone) {
   float airMass = 1.0 / (max(sunDir.y, 0.0) + 0.50572 * pow(max(96.07995 - zenith, 0.01), -1.6364));
   // L'ozone, vers 25 km, est traversé sous un angle moins rasant que les basses couches
   float ozoneMass = ozone.x * inversesqrt(sunDir.y * sunDir.y + ozone.y);
-  vec3 tau = (RAYLEIGH * RAYLEIGH_HEIGHT + uFog * AEROSOL_HEIGHT) * airMass * airScale + OZONE * ozoneMass;
+  vec3 tau = (RAYLEIGH * RAYLEIGH_HEIGHT + haze * AEROSOL_HEIGHT) * airMass * airScale + OZONE * ozoneMass;
   return exp(-tau) * smoothstep(-0.05, 0.02, sunDir.y);
 }
 
 // Distance qui désigne un rayon sans fin (ciel) : l'air y est intégré jusqu'à l'infini, courbure comprise
 const float SKY_DISTANCE = 1e7;
 
-// Lumière diffusée vers l'œil le long du rayon (ro, rd) sur t mètres ; transmittance : part de la lumière du fond
-// qui traverse ce segment. sunLit : part de l'air du segment éclairée par le soleil direct (la diffusion multiple
-// n'en dépend pas)
-vec3 inScatter(vec3 ro, vec3 rd, float t, float sunLit, out vec3 transmittance) {
-  vec2 air = t < SKY_DISTANCE
-    ? vec2(opticalLength(ro.y, rd.y, t, RAYLEIGH_HEIGHT), opticalLength(ro.y, rd.y, t, AEROSOL_HEIGHT))
-    : vec2(skyOpticalLength(ro.y, rd, RAYLEIGH_HEIGHT), skyOpticalLength(ro.y, rd, AEROSOL_HEIGHT));
+// Longueurs optiques jusqu'à l'infini : molécules, aérosols
+vec2 skyAir(float y, vec3 rd) {
+  return vec2(skyOpticalLength(y, rd, RAYLEIGH_HEIGHT), skyOpticalLength(y, rd, AEROSOL_HEIGHT));
+}
+
+// inScatter() pour des longueurs optiques air déjà connues
+vec3 airLight(vec2 air, vec3 rd, float sunLit, out vec3 transmittance) {
   vec3 tauR = RAYLEIGH * air.x;
-  vec3 tauA = vec3(uFog * air.y);
+  vec3 tauA = vec3(haze * air.y);
   transmittance = exp(-(tauR + tauA));
   float mu = dot(rd, uSunDir);
   float phaseR = 0.0596831 * (1.0 + mu * mu);
@@ -96,10 +114,22 @@ vec3 inScatter(vec3 ro, vec3 rd, float t, float sunLit, out vec3 transmittance) 
   vec3 sunR = rd.y < 0.0
     ? mix(sunColDown, sunColLow, smoothstep(-0.1, 0.0, rd.y))
     : mix(sunColLow, sunColAloft, smoothstep(0.0, 0.1, rd.y));
-  vec3 lightR = sunR * (phaseR * SCATTER_INTENSITY * sunLit + MULTIPLE_SCATTERING);
-  vec3 lightA = sunCol * (phaseA * SCATTER_INTENSITY * AEROSOL_ALBEDO * sunLit + MULTIPLE_SCATTERING);
+  // Vers le bas, l'air est pris entre l'œil et le sol : il garde sa clarté du soir, pour ne pas voiler le relief
+  float multiple = mix(min(multipleScattering, 2.0 * MULTIPLE_SCATTERING.x), multipleScattering, smoothstep(-0.25, 0.0, rd.y));
+  vec3 lightR = sunR * (phaseR * SCATTER_INTENSITY * sunLit + multiple);
+  vec3 lightA = sunCol * (phaseA * SCATTER_INTENSITY * AEROSOL_ALBEDO * sunLit + multiple);
   vec3 tau = tauR + tauA;
   return (tauR * lightR + tauA * lightA) / max(tau, vec3(1e-9)) * (1.0 - transmittance);
+}
+
+// Lumière diffusée vers l'œil le long du rayon (ro, rd) sur t mètres ; transmittance : part de la lumière du fond
+// qui traverse ce segment. sunLit : part de l'air du segment éclairée par le soleil direct (la diffusion multiple
+// n'en dépend pas)
+vec3 inScatter(vec3 ro, vec3 rd, float t, float sunLit, out vec3 transmittance) {
+  vec2 air = t < SKY_DISTANCE
+    ? vec2(opticalLength(ro.y, rd.y, t, RAYLEIGH_HEIGHT), opticalLength(ro.y, rd.y, t, AEROSOL_HEIGHT))
+    : skyAir(ro.y, rd);
+  return airLight(air, rd, sunLit, transmittance);
 }
 
 // Longueur (m) du rayon de la caméra qui reste dans l'ombre portée du relief cachant le soleil. Cette ombre est
@@ -152,9 +182,13 @@ const float SKY_AEROSOL_G = 0.7;
 // la normale. Une face tournée vers le soleil caché voit ainsi le ciel lumineux de ce côté. L'air est pris à
 // l'altitude du sol éclairé et non à celle de l'œil : vu d'avion, le sol reçoit toujours le ciel de sa propre
 // altitude. Le disque solaire en est exclu : le soleil direct est compté à part
-vec3 skyIrradiance(float y, vec3 n) {
+// Celui du sol plat, level, dont on a presque toujours besoin aussi, vient des mêmes directions
+vec3 skyIrradiance(float y, vec3 n, out vec3 level) {
   aerosolG = SKY_AEROSOL_G;
-  vec3 ro = vec3(0.0, max(y, 0.0), 0.0);
+  float scattering = multipleScattering;
+  // Le ciel pâli de midi n'éclaire pas davantage le sol : il en effacerait le modelé
+  multipleScattering = MULTIPLE_SCATTERING.x;
+  y = max(y, 0.0);
   vec3 side = normalize(vec3(uSunDir.x, 0.0, uSunDir.z) + vec3(1e-4, 0.0, 0.0));
   vec3 across = vec3(-side.z, 0.0, side.x);
   vec3 dirs[5] = vec3[5](
@@ -164,12 +198,26 @@ vec3 skyIrradiance(float y, vec3 n) {
     normalize(across + vec3(0.0, 0.35, 0.0)),
     normalize(-across + vec3(0.0, 0.35, 0.0))
   );
+  // Les quatre dernières, de même hauteur, traversent autant d'air
+  vec2 air = skyAir(y, dirs[0]), airLow = skyAir(y, dirs[1]);
   vec3 sum = vec3(0.0);
+  level = vec3(0.0);
   for (int i = 0; i < 5; i++) {
     vec3 transmittance;
-    sum += inScatter(ro, dirs[i], SKY_DISTANCE, 1.0, transmittance) * max(dot(n, dirs[i]) + 0.5, 0.0);
+    vec3 light = airLight(i == 0 ? air : airLow, dirs[i], 1.0, transmittance);
+    sum += light * max(dot(n, dirs[i]) + 0.5, 0.0);
+    level += light * (dirs[i].y + 0.5);
   }
   aerosolG = AEROSOL_G;
+  multipleScattering = scattering;
   // Le sol plat reçoit 2,5 fois la luminance moyenne de ces directions (poids total 4,8)
+  level *= 0.52;
   return sum * 0.52;
+}
+
+// Éclairement venu du ciel reçu par un sol plat à l'altitude y
+vec3 skyIrradiance(float y) {
+  vec3 level;
+  skyIrradiance(y, vec3(0.0, 1.0, 0.0), level);
+  return level;
 }

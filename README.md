@@ -127,19 +127,29 @@ Chaque push sur `main` est testé, construit et publié sur la branche `gh-pages
 36. **Ciel et brume unifiés** : la même intégrale, prise jusqu'à l'infini pour le ciel, d'où un raccord sans
     jointure.
 37. **Ombre volumétrique du relief dans l'air** (`shadowedLength`) : rayons crépusculaires bon marché.
+38. **Ciel de midi** : soleil haut, la diffusion multiple et la brume augmentent, davantage au-dessus du désert.
+
+### Nuages (`clouds.glsl`)
+
+39. **Cumulus en relief sur une sphère** : base plate, épaisseur tirée d'un bruit rare en désert et plus dense sur les
+    côtes et les montagnes. Le rayon n'en parcourt que la couche, à grands pas : la longueur passée dedans, interpolée
+    entre deux points, donne l'opacité.
+40. **Altocumulus et cirrus** : deux voiles sans épaisseur, les cirrus étirés par le vent d'altitude.
+41. **Ombres des nuages** : le sol et l'eau lisent la même forme de cumulus dans la direction du soleil ; un nuage
+    rend en lumière diffuse une partie de ce qu'il arrête.
 
 ### Post-traitement et pipeline (`terrain.frag.glsl`, `scheduler.ts`, `renderer.ts`)
 
-38. **Exposition auto-adaptative** fondée sur la luminance d'un sol plat, avec compensation du contre-jour.
-39. **Tone mapping ACES** (approximation de Narkowicz), puis gamma.
-40. **Vignettage, éblouissement solaire, grain fixe** servant de dithering contre le banding.
-41. **Résolution adaptative** : aperçu dont l'échelle suit la cadence mesurée (médiane et zone morte).
-42. **Raffinement progressif** par niveaux de résolution, calculés par bandes sur plusieurs images.
-43. **Antialiasing par accumulation** : 6 rendus décalés d'un sous-pixel (`uJitter`), moyennés par blending
+42. **Exposition auto-adaptative** fondée sur la luminance d'un sol plat, avec compensation du contre-jour.
+43. **Tone mapping ACES** (approximation de Narkowicz), puis gamma.
+44. **Vignettage, éblouissement solaire, grain fixe** servant de dithering contre le banding.
+45. **Résolution adaptative** : aperçu dont l'échelle suit la cadence mesurée (médiane et zone morte).
+46. **Raffinement progressif** par niveaux de résolution, calculés par bandes sur plusieurs images.
+47. **Antialiasing par accumulation** : 6 rendus décalés d'un sous-pixel (`uJitter`), moyennés par blending
     avec `CONSTANT_ALPHA`.
-44. **Lecture GPU → CPU asynchrone (« sondes »)** : `readPixels` vers un PBO, `fenceSync` puis `getBufferSubData`,
+48. **Lecture GPU → CPU asynchrone (« sondes »)** : `readPixels` vers un PBO, `fenceSync` puis `getBufferSubData`,
     floats empaquetés bit à bit dans du RGBA8.
-45. **Assemblage modulaire des shaders**, constantes TypeScript injectées en tête du GLSL.
+49. **Assemblage modulaire des shaders**, constantes TypeScript injectées en tête du GLSL.
 
 ## Le relief n'existe qu'en GLSL
 
@@ -175,7 +185,7 @@ src/
 └── render/          Rendu WebGL2
     ├── renderer.ts  Programmes, cibles, envoi des uniformes, sondes ; assemble les shaders
     ├── uniforms.glsl, noise.glsl, climate.glsl, rock.glsl, height.glsl   Relief
-    ├── raymarch.glsl, atmosphere.glsl, shading.glsl
+    ├── raymarch.glsl, atmosphere.glsl, clouds.glsl, shading.glsl
     ├── terrain.frag.glsl  main() du shader de terrain
     ├── probe.frag.glsl    main() des sondes
     └── fullscreen.vert.glsl, blit.frag.glsl

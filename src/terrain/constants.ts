@@ -342,6 +342,30 @@ export const REED_CELLS = 16;
  */
 export const EARTH_RADIUS = (6371000 * 7) / 6;
 
+// ---------- Nuages ----------
+
+/** Cumulus : altitude (m) de leur base plate, au-dessus de presque tous les sommets, et épaisseur maximale (m). */
+export const CUMULUS_BASE = 3000;
+export const CUMULUS_THICKNESS = 1350;
+/** Longueur d'onde (m) des plus gros cumulus, et des régions plus ou moins nuageuses. */
+export const CUMULUS_SIZE = 6000;
+export const CUMULUS_REGION = 45000;
+/** Épaisseur (m) à partir de laquelle un cumulus devient opaque. */
+export const CUMULUS_SOFTNESS = 160;
+/** Forme (voir cumulusShape) sous laquelle leur bord s'amincit. */
+export const CUMULUS_EDGE = 0.2;
+/** Pas (m) d'un rayon qui entre dans la couche des cumulus, et ce qu'il gagne par mètre de distance à cette entrée. */
+export const CUMULUS_STEP = [130, 0.01];
+/** Plus longue traversée (m) de leur couche suivie par un rayon rasant. */
+export const CUMULUS_REACH = 40000;
+/** Altitudes (m) des voiles d'altocumulus et de cirrus. */
+export const ALTOCUMULUS_ALTITUDE = 7000;
+export const CIRRUS_ALTITUDE = 10500;
+/** Distance (m) au-delà de laquelle aucun nuage n'est cherché : la brume les a effacés. */
+export const CLOUD_HORIZON = 400000;
+/** Part du soleil direct arrêtée au cœur de l'ombre d'un cumulus, soleil bas puis haut. */
+export const CLOUD_SHADOW = [0.4, 0.85];
+
 // ---------- Export vers le shader ----------
 
 const GLSL_INTS: Record<string, number> = {
@@ -489,6 +513,18 @@ const GLSL_FLOATS: Record<string, number | readonly number[]> = {
   REED_WIDTH,
   REED_DISTANCE,
   EARTH_RADIUS,
+  CUMULUS_BASE,
+  CUMULUS_THICKNESS,
+  CUMULUS_SIZE,
+  CUMULUS_REGION,
+  CUMULUS_SOFTNESS,
+  CUMULUS_EDGE,
+  CUMULUS_STEP,
+  CUMULUS_REACH,
+  ALTOCUMULUS_ALTITUDE,
+  CIRRUS_ALTITUDE,
+  CLOUD_HORIZON,
+  CLOUD_SHADOW,
 };
 
 function glslFloat(value: number): string {

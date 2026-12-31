@@ -7,6 +7,7 @@ import rockSource from './rock.glsl?raw';
 import heightSource from './height.glsl?raw';
 import raymarchSource from './raymarch.glsl?raw';
 import atmosphereSource from './atmosphere.glsl?raw';
+import cloudsSource from './clouds.glsl?raw';
 import shadingSource from './shading.glsl?raw';
 import mainSource from './terrain.frag.glsl?raw';
 import probeSource from './probe.frag.glsl?raw';
@@ -28,13 +29,13 @@ export interface Target {
 // terrain/constants.ts ; celui des sondes reprend le relief avec un autre main()
 const HEADER = ['#version 300 es', 'precision highp float;', 'precision highp int;', glslConstants()];
 const RELIEF = [uniformsSource, noiseSource, climateSource, rockSource, heightSource];
-const TERRAIN_SOURCE = [...HEADER, ...RELIEF, raymarchSource, atmosphereSource, shadingSource, mainSource].join('\n');
+const TERRAIN_SOURCE = [...HEADER, ...RELIEF, raymarchSource, atmosphereSource, cloudsSource, shadingSource, mainSource].join('\n');
 const PROBE_SOURCE = [...HEADER, ...RELIEF, probeSource].join('\n');
 
 const TERRAIN_UNIFORMS = [
   'uResolution', 'uCamY', 'uCamRot', 'uFocal', 'uJitter', 'uSunVisible', 'uSunShadow',
   'uSunDir', 'uScale', 'uBiomeScale', 'uMountainBias', 'uDesertBias', 'uDetail', 'uStep', 'uWater', 'uVegetation',
-  'uSnow', 'uFog', 'uExposure', 'uPreview', 'uLodHeight', 'uBiomes', 'uMaxH',
+  'uSnow', 'uFog', 'uClouds', 'uExposure', 'uPreview', 'uLodHeight', 'uBiomes', 'uMaxH',
   'uOctFrac', 'uOctCell', 'uFieldFrac', 'uFieldCell', 'uRockFrac', 'uRockCell', 'uRockRot', 'uDuneScale',
   'uAhead', 'uRelative',
 ] as const;
@@ -341,6 +342,7 @@ export class Renderer {
     gl.uniform1f(u.uVegetation, params.vegetation);
     gl.uniform1f(u.uSnow, params.snow);
     gl.uniform1f(u.uFog, params.fog * 1e-4);
+    gl.uniform1f(u.uClouds, params.clouds);
     gl.uniform1f(u.uExposure, params.exposure);
     gl.uniform3fv(u.uBiomes, biomes().flatMap((b) => [b.base, b.amplitude, b.gain]));
     gl.uniform1f(u.uMaxH, maxTerrainHeight());

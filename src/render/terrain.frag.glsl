@@ -1,6 +1,6 @@
 // ---------- Point d'entrée ----------
 // Assemblé par renderer.ts à la suite de : constantes générées, uniforms, noise, climate, rock, height,
-// raymarch, atmosphere et shading.
+// raymarch, atmosphere, clouds et shading.
 
 // Éblouissement : voile large et halo serré autour du soleil, pondérés par uSunVisible
 const float GLARE_WIDE = 0.03;
@@ -16,6 +16,8 @@ const float EXPOSURE_ADAPT = 0.6;
 const float GROUND_REF = 2000.0;
 // Gain d'exposition supplémentaire quand on regarde vers un soleil bas
 const float BACKLIGHT_ADAPT = 0.6;
+// Baisse d'exposition dans le désert, soleil haut
+const float DESERT_ADAPT = 0.25;
 // Amplitude du grain, qui sert aussi de tramage contre les aplats en escalier
 const float GRAIN = 1.0 / 255.0;
 
@@ -24,14 +26,19 @@ void main() {
   pixelAngle = 2.0 / (uResolution.y * uFocal);
   lodPixelAngle = 2.0 / (uLodHeight * uFocal);
 
+  vec3 here = climate(vec2(0.0));
+  setAir(here.y);
   sunCol = sunColor(uSunDir, 1.0, OZONE_GROUND);
   sunColAloft = sunColor(uSunDir, RAYLEIGH_SCATTER_AIR, OZONE_ALOFT);
   // La lueur rasante n'existe que soleil bas : plus haut, l'horizon est éclairé comme le reste du ciel
   sunColLow = mix(sunColor(uSunDir, exp(-uCamY / RAYLEIGH_HEIGHT), OZONE_GROUND), sunColAloft, smoothstep(0.03, 0.15, uSunDir.y));
   sunColDown = sunColor(uSunDir, mix(exp(-min(uCamY, GROUND_REF) / RAYLEIGH_HEIGHT), RAYLEIGH_SCATTER_AIR, 0.5), OZONE_GROUND);
-  vec3 flatGround = sunCol * SUN_IRRADIANCE * max(uSunDir.y, 0.0) + skyIrradiance(min(uCamY, GROUND_REF), vec3(0.0, 1.0, 0.0));
+  skyFlat = skyIrradiance(min(uCamY, GROUND_REF));
+  vec3 flatGround = sunCol * SUN_IRRADIANCE * max(uSunDir.y, 0.0) + skyFlat;
   float daylight = dot(flatGround, vec3(0.2126, 0.7152, 0.0722));
   float exposure = uExposure * clamp(pow(DAYLIGHT_REF / daylight, EXPOSURE_ADAPT), 0.4, 4.0);
+  // Le sable, bien plus clair que les autres sols, serait surexposé en plein soleil
+  exposure *= 1.0 - DESERT_ADAPT * here.y * smoothstep(HIGH_SUN.x, HIGH_SUN.y, uSunDir.y);
   // À contre-jour, on regarde surtout des faces à l'ombre : l'œil s'y adapte en partie
   vec3 forward = uCamRot[2];
   float backlit = smoothstep(0.2, 0.9, dot(normalize(forward.xz + 1e-6), normalize(uSunDir.xz + 1e-6)))
@@ -73,17 +80,24 @@ void main() {
       share = traceReflection(p, tWater, water.reflected, ground, travelled);
       shadowSteps = uPreview > 0.5 ? 0 : 24;
     }
+    // Une montagne ou une caméra plus haute que les cumulus : il peut s'en trouver devant le sol. Celui que cache un nuage
+    // opaque n'est pas ombré
+    vec4 front = max(ro.y, p.y) > CUMULUS_BASE ? cumulusAhead(ro, rd, seen, shaded) : vec4(0.0);
+    if (front.a >= 1.0) share = 0.0;
     col = share > 0.0 ? shadeTerrain(ground, travelled, shadowSteps, !wet) : vec3(0.0);
     if (wet) {
-      vec3 reflection = sky(water.reflected, 0.0);
+      vec3 reflection = reflectClouds(sky(water.reflected, 0.0), p, water.reflected, sqrt(water.variance), water.climate);
       if (share > 0.0) reflection = mix(reflection, applyFog(col, p, ground, 0.0), share);
       col = shadeWater(p, down, tWater, water, reflection);
     }
     col = applyFog(addReeds(col, p, rd, seen), ro, p, shaded);
-  } else col = sky(rd, shaded);
+    col = mix(col, front.rgb, front.a);
+  } else col = addClouds(sky(rd, shaded), ro, rd, shaded);
 
   float mu = max(dot(rd, uSunDir), 0.0);
-  col += sunCol * uSunVisible * (GLARE_WIDE * pow(mu, 8.0) + GLARE_NARROW * pow(mu, 400.0));
+  // Un nuage devant le soleil atténue l'éblouissement ; loin du soleil, il est négligeable
+  float veiled = mu > 0.6 ? cloudShade(ro, here) : 1.0;
+  col += sunCol * uSunVisible * veiled * (GLARE_WIDE * pow(mu, 8.0) + GLARE_NARROW * pow(mu, 400.0));
 
   col = pow(aces(col * exposure), vec3(1.0 / 2.2));
   vec2 p = fragCoord / uResolution - 0.5;
