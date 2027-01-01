@@ -236,7 +236,7 @@ float terrainHeight(vec2 x, vec3 c, float octaves, float aboveDunes, out vec2 sl
   // Leur pente n'est pas ajoutée à slope : elle ne sert que sur les parois, où il n'y a pas de dunes
   cliffFront.y += DUNE_MAX_HEIGHT;
   if (h < aboveDunes) return h + DUNE_MAX_HEIGHT;
-  return h + duneSand(x, minWavelength, erg, contact);
+  return h + duneSand(x, minWavelength, erg, contact, h - uWater);
 }
 
 // Hauteur (m) à ajouter au sol pour les bancs de roche, tant qu'ils se voient
@@ -283,7 +283,7 @@ float surfaceDistance(vec3 p, float t, Fields fields, out vec3 cover) {
   vec3 cliffFront;
   // Loin au-dessus des dunes, la distance à leur borne haute suffit. La marge croît avec la distance, pour rester
   // hors de la pénombre de softShadow()
-  float aboveDunes = p.y - DUNE_MAX_HEIGHT - max(0.5 * DUNE_MAX_HEIGHT, 0.05 * t);
+  float aboveDunes = p.y - DUNE_MAX_HEIGHT - max(0.15 * DUNE_MAX_HEIGHT, 0.05 * t);
   vec3 c = climate(fieldsNear(fields, p.xz));
   Hill hill;
   cover.z = lowland(c.x);

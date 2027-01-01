@@ -1154,7 +1154,7 @@ vec3 terrainAlbedo(vec3 p, vec3 c, inout Surface s, float t, bool detailed) {
   float erg = ergWeight(desert);
   float dunes = 0.0;
   if (erg > 0.0) {
-    float depth = duneSand(p.xz, uScale * exp2(-lod(t)), erg * duneWeight(c.x, desert), 1.0);
+    float depth = duneSand(p.xz, uScale * exp2(-lod(t)), erg * duneWeight(c.x, desert), 1.0, p.y - uWater);
     // Le pied des dunes s'étale plus ou moins loin sur le sol dur
     dunes = smoothstep(0.1, 0.8, depth * (1.0 + 0.8 * sandVariation)) * smoothstep(0.45, 0.6, gentleSlope);
   }

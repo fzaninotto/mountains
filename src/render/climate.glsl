@@ -206,29 +206,37 @@ vec4 randomBytes(uint bits) {
 
 // Dunes de la couche `layer` : leur épaisseur (m), et la part conservée du relief qu'elles portent, qui s'annule autour
 // de leurs arêtes. Les dunes se suivent dans le sens du vent, par rangées d'une grille ; dans une rangée, une dune par
-// cellule au plus, soudée ou non à ses voisines par ses cornes. Leur arête commune est une courbe sinueuse à valeur
-// unique qui reste dans sa rangée : deux arêtes se rejoignent (l'une disparaît sous la face d'avalanche de l'autre) ou
-// s'éteignent, mais ne se croisent jamais.
+// cellule au plus. Là où le sable abonde, elle est soudée ou non à ses voisines par ses cornes, et leur arête commune est
+// une courbe sinueuse ; là où il manque (scarcity, de 0 à 1), c'est une barkhane isolée, de taille et de place variables
+// dans sa cellule. Une arête est à valeur unique et reste dans sa rangée : deux arêtes se rejoignent (l'une disparaît
+// sous la face d'avalanche de l'autre) ou s'éteignent, mais ne se croisent jamais.
 // along, side : gradients (sans unité) des coordonnées le long du vent et en travers ; shift : leurs écarts à x (m) ;
-// amplitude : hauteur relative ; scarcity (0 à 1) : manque de sable, qui creuse toutes les baies (barkhanes)
+// amplitude : hauteur relative ; density (0 à 1) : part et taille des barkhanes
 vec2 duneRidges(int layer, vec2 x, vec2 along, vec2 side, vec2 shift, float amplitude, float blur,
-  float scarcity) {
-  uint k = uDuneScale[2 + layer];
-  float spacing = uBiomeScale / float(k);
-  vec2 origin = float(k) * uFieldFrac[0];
+  float scarcity, float density) {
+  // Cellules plus larges en travers du vent que dans son sens
+  uvec2 k = uvec2(uDuneScale[2 + layer], uint(float(uDuneScale[2 + layer]) / DUNE_BREADTH[layer] + 0.5));
+  float spacing = uBiomeScale / float(k.x), breadth = float(k.x) / float(k.y);
+  vec2 origin = vec2(k) * uFieldFrac[0];
   vec2 cellOrigin = floor(origin);
   uvec2 cell = k * uFieldCell[0] + uvec2(ivec2(cellOrigin)) + uint(layer) * uvec2(40503u, 97u);
-  vec2 q = origin - cellOrigin + (x + shift) / spacing;
+  vec2 q = origin - cellOrigin + (x + shift) * vec2(k) / uBiomeScale;
   float row = floor(q.x);
   float h = 0.0, carried = 1.0;
   float height = DUNE_HEIGHTS[layer] * amplitude;
-  // Longueur maximale d'une face d'avalanche, en rangées
-  float reach = max(height / (DUNE_LEE_SLOPE * spacing) * 1.5 * length(along), 0.7);
+  // Les dunes se détachent d'abord les unes des autres, puis prennent la forme de barkhanes
+  float joined = 1.0 - smoothstep(0.1, 0.55, scarcity), alone = smoothstep(0.55, 1.0, scarcity);
+  // Obliquité des deux coordonnées, que la rotation du vent cisaille
+  float shear = dot(side, along) / dot(along, along);
+  // Emprise d'une dune dans la rangée d'aval : le relief porté s'y efface, et sa face d'avalanche y descend au plus de
+  // r + fall * (1 - r²) - 1, maximum sur le recul r de l'arête, où fall est la longueur (en rangées) de la face la plus
+  // haute, obliquité comprise
+  float fall = max(1.9 * height * length(along) / (DUNE_LEE_SLOPE * spacing), 0.5);
+  float reach = max(fall + 0.25 / fall, 0.97 + DUNE_CLEARING[layer]) - 1.0;
   // Rangée d'amont (sa face d'avalanche), celle du point, et celle d'aval (son dos)
   for (float j = row - 1.0; j <= row + 1.0; j++) {
     // Distance au pied du dos ; hors de l'emprise de la crête, rien à calculer
-    float foot = q.x - j + DUNE_FOOT;
-    if (foot <= 0.0 || q.x - j > 1.0 + reach) continue;
+    if (q.x - j + DUNE_FOOT <= 0.0 || q.x - j > 1.0 + reach) continue;
     // Chaque rangée est décalée dans les deux sens, pour que rien ne s'aligne d'une crête à l'autre
     vec4 c = randomBytes(hashBits(uvec2(cell.x + uint(int(j)), 7919u + uint(layer))));
     float y = q.y + c.x;
@@ -239,29 +247,52 @@ vec2 duneRidges(int layer, vec2 x, vec2 along, vec2 side, vec2 shift, float ampl
     // Recul de l'arête dans la rangée et sa dérivée : une courbe oblique d'un nœud au suivant, creusée entre les deux
     // d'une baie plus ou moins profonde (ou, parfois, bombée)
     float z = 1.0 - y, ease = y * y * (3.0 - 2.0 * y), bump = 16.0 * y * y * z * z;
-    float rise = DUNE_MEANDER * (b.x - a.x), bay = mix(DUNE_BAY[0], DUNE_BAY[1], mix(a.y, 1.0, scarcity));
+    float rise = DUNE_MEANDER * (b.x - a.x), bay = mix(DUNE_BAY[0], DUNE_BAY[1], a.y);
     float recess = DUNE_ADVANCE - DUNE_STAGGER * c.y - DUNE_MEANDER * (1.0 - a.x) + rise * ease - bay * bump;
     float bend = 6.0 * y * z * rise - 32.0 * bay * y * z * (1.0 - 2.0 * y);
     // Hauteur de l'arête : celle de la dune au milieu de la cellule (nulle si elle est absente), et celle du col qui la
-    // soude à la voisine, souvent nul, aux nœuds ; plus basse là où elle avance sous le vent
-    vec2 pass = vec2(a.z, b.z) * step(DUNE_GAP, vec2(a.z, b.z));
+    // soude à la voisine, parfois nul, aux nœuds ; plus basse là où elle avance sous le vent
+    vec2 pass = joined * vec2(a.z, b.z) * step(DUNE_GAP, vec2(a.z, b.z));
     float summit = a.w > DUNE_SHARE[layer] ? 0.0 : 1.0 - 0.6 * a.w / DUNE_SHARE[layer];
     float crest = height * mix(mix(pass.x, pass.y, ease), summit, bump) * (1.0 - recess * recess);
+    float tail = DUNE_FOOT, low = DUNE_LOW[layer] * height;
+    if (alone > 0.0) {
+      // Barkhane : demi-largeur, relative à l'espacement des rangées. Les petites sont les plus nombreuses, et toutes
+      // rapetissent avant de disparaître
+      float grown = smoothstep(0.0, 0.25, density - a.w);
+      float size = mix(DUNE_BARCHAN_SIZE[0], DUNE_BARCHAN_SIZE[1], a.z * a.z) * mix(0.4, 1.0, grown);
+      // Elle tient dans sa cellule, même oblique
+      size = min(size, 0.48 * breadth / (1.0 + abs(shear)));
+      // Arc parabolique, aux cornes sous le vent ; son axe suit le vent, quelle que soit l'orientation de la grille.
+      // v est l'écart à cet axe, de -1 à 1 d'une corne à l'autre
+      float curve = size * mix(0.95, 1.3, fract(7.0 * a.y));
+      float head = mix(0.03, 0.97 - curve, a.y);
+      float margin = size * (1.0 + abs(shear)) / breadth;
+      float v = (y - mix(margin, 1.0 - margin, a.x)) * breadth - shear * (q.x - j - head);
+      v = clamp(v / size, -1.0, 1.0);
+      float body = 1.0 - v * v;
+      recess = mix(recess, head + curve * v * v, alone);
+      bend = mix(bend, 2.0 * curve * breadth / size * v, alone);
+      crest = mix(crest, DUNE_BARCHAN_ASPECT * 2.0 * size * spacing * grown * body * (1.0 - 0.35 * v * v), alone);
+      // Dos ovale
+      tail = mix(tail, min(size * (1.45 * sqrt(body + 0.01) - 0.1) - head, DUNE_FOOT), alone);
+      low = mix(low, 0.01 * size * spacing, alone);
+    }
     if (crest <= 0.0) continue;
-    // Une arête très basse ne serait qu'un trait : le bout des dunes est aplati
-    float low = 0.05 * height;
-    crest = crest < 2.0 * low ? crest * crest / (4.0 * low) : crest - low;
+    // Le relief porté est entièrement effacé avant que l'arête ne naisse : elle ne le croise jamais, même à son bout, aplati
+    // pour ne pas finir en un trait
+    float clearing = smoothstep(0.0, 2.5 * low, crest);
+    crest = max(crest - 2.0 * low, 0.0);
+    crest = DUNE_RAISE[layer] * (crest < 2.0 * low ? crest * crest / (4.0 * low) : crest - low);
     // Dos : en pente douce depuis son pied, sous la face de la crête d'amont
-    // Isolée, une dune s'amincit vers l'amont : son pied avance de part et d'autre du milieu
-    float tail = DUNE_FOOT * mix(1.0, 0.5 + 0.5 * bump, scarcity);
-    float up = clamp((q.x - j + tail) / (recess + tail), 0.0, 1.0);
+    float up = clamp((q.x - j + tail) / max(recess + tail, 0.02), 0.0, 1.0);
     float back = crest * up * up * (2.4 - 1.4 * up);
     // Distance (m) au-delà de l'arête : écart divisé par la longueur de son gradient, qui tient compte de son obliquité.
     // Loin sous le vent, une obliquité moyenne la remplace : ses variations d'un point à l'autre y feraient des parois
     float ahead = q.x - j - recess, lee = max(ahead, 0.0);
-    float past = ahead * spacing / mix(length(along - bend * side), 1.2 * length(along), lee / (lee + 0.35));
-    // Le relief porté s'efface des deux côtés de l'arête, même basse : il ne la traverse pas
-    carried *= mix(1.0, smoothstep(0.1, DUNE_CLEARING[layer], abs(ahead)), smoothstep(0.0, 0.15 * height, crest));
+    float past = ahead * spacing / mix(length(along - bend / breadth * (side - alone * shear * along)), 1.2 * length(along), lee / (lee + 0.35));
+    // Le relief porté s'efface des deux côtés de l'arête
+    carried *= mix(1.0, smoothstep(0.1, DUNE_CLEARING[layer], abs(ahead)), clearing);
     float dune = back - DUNE_LEE_SLOPE * 0.5 * (past + sqrt(past * past + blur * blur));
     // Le raccord s'annule avec la dune, sans quoi son bord ferait une marche
     if (dune > 0.0) h = softMax(h, dune, DUNE_MERGE * min(1.0, 0.5 * dune) + 1e-3);
@@ -269,50 +300,74 @@ vec2 duneRidges(int layer, vec2 x, vec2 along, vec2 side, vec2 shift, float ampl
   return vec2(h, carried);
 }
 
-// Épaisseur de sable (m) : des dunes sinueuses, les ordinaires montant sur le dos des grandes. sand (0 à 1) abaisse
-// l'ensemble sous le sol dur : au bord de l'erg, et là où le sable est rare, il n'en dépasse que des dunes isolées.
+// Épaisseur de sable (m) : des dunes sinueuses, les ordinaires montant sur le dos des grandes. Au bord de l'erg (sand,
+// de 0 à 1), et là où le sable est rare, la nappe s'amincit et se déchire en plaques, les dunes
+// s'abaissent, se détachent, puis se réduisent à des barkhanes de plus en plus rares sur le sol dur. shore, hauteur du
+// sol au-dessus de l'eau (m) : les dunes s'effacent vers le rivage, et n'existent pas sous l'eau.
 // Contre le relief (contact = 0), le sable n'est plus qu'une nappe. Les dunes plus fines que minWavelength se fondent
 // dans leur épaisseur moyenne, et leurs arêtes s'arrondissent avant.
 // La marche des rayons compte sur une pente sous DUNE_MAX_SLOPE presque partout (raymarch.glsl)
-float duneSand(vec2 x, float minWavelength, float sand, float contact) {
-  if (sand <= 0.0) return 0.0;
+float duneSand(vec2 x, float minWavelength, float sand, float contact, float shore) {
+  if (sand <= 0.0 || shore <= 0.0) return 0.0;
   float abundance;
   vec2 wind = duneWind(x, abundance);
-  float supply = smoothstep(0.0, 0.8, sand) * smoothstep(DUNE_ABUNDANCE[0], DUNE_ABUNDANCE[1], abundance);
+  vec2 field = uFieldFrac[0] + x / uBiomeScale;
+  float coast = smoothstep(0.0, DUNE_SHORE_HEIGHT, shore);
+  // Près de l'eau, de petites dunes basses
+  float rise = smoothstep(0.0, 0.6 * DUNE_SHORE_HEIGHT, shore);
+  float level = (abundance - DUNE_ABUNDANCE[0]) / (DUNE_ABUNDANCE[1] - DUNE_ABUNDANCE[0]);
+  if (level <= -DUNE_STREAK) return 0.0;
+  // Un même bruit donne les langues de sable, les méandres des rangées et la hauteur des dunes
+  uvec2 streak = uDuneScale[0] * uvec2(DUNE_STREAK_SCALE[0], DUNE_STREAK_SCALE[1]);
+  vec3 meander = noised(vec2(streak) * field + vec2(3.1, 8.3), streak * uFieldCell[0]);
+  level += DUNE_STREAK * meander.x;
+  float supply = smoothstep(0.0, 0.8, sand) * clamp(level, 0.0, 1.0);
   if (supply <= 0.0) return 0.0;
-  float lowered = DUNE_BURIAL * (1.0 - supply);
-  // Isolées, les dunes sont des croissants aux cornes tournées sous le vent
-  float scarcity = smoothstep(0.2, 0.7, 1.0 - supply);
-  float h = DUNE_MEAN;
-  float smallFade = smoothstep(2.0 * minWavelength, 4.0 * minWavelength, uBiomeScale / float(uDuneScale[2])) * contact;
+  float bare = 1.0 - smoothstep(DUNE_SCARCITY[0], DUNE_SCARCITY[1], supply);
+  supply *= mix(0.3, 1.0, coast);
+  float scarcity = 1.0 - smoothstep(DUNE_SCARCITY[0], DUNE_SCARCITY[1], supply);
+  float density = DUNE_BARCHAN_SHARE * smoothstep(0.0, DUNE_SCARCITY[0], supply);
+  // Nappe entre les dunes : elle s'enfonce sous le sol dur quand le sable manque
+  float sheet = mix(2.4, DUNE_BASE, coast) * (1.0 - smoothstep(0.1, 0.7, bare)) - 1.2 * bare;
+  float mean = mix(DUNE_MEAN - DUNE_BASE, 1.5 * density, scarcity);
+  float h = sheet + rise * mean;
+  float smallFade = smoothstep(3.0 * minWavelength, 6.0 * minWavelength, uBiomeScale / float(uDuneScale[2])) * contact;
   float largeFade = smoothstep(minWavelength, 2.0 * minWavelength, uBiomeScale / float(uDuneScale[3])) * contact;
   if (largeFade > 0.0) {
-    vec2 field = uFieldFrac[0] + x / uBiomeScale;
-    // Méandres des rangées, et hauteur des dunes : écarts à x des coordonnées le long du vent et en travers, et
-    // gradients de ces coordonnées
-    float k = float(uDuneScale[3]);
-    vec3 meander = noised(k * field + vec2(3.1, 8.3), uDuneScale[3] * uFieldCell[0]);
+    // Écarts à x des coordonnées le long du vent et en travers, et gradients de ces coordonnées
     vec2 shift = vec2(DUNE_WARP * abundance + DUNE_WAVE[0] * meander.x, DUNE_WAVE[1] * meander.x);
-    vec2 drift = k / uBiomeScale * meander.yz;
+    vec2 drift = vec2(streak) / uBiomeScale * meander.yz;
     wind += DUNE_WAVE[0] * drift;
     vec2 side = vec2(0.0, 1.0) + DUNE_WAVE[1] * drift;
     float blur = 0.3 + 0.5 * minWavelength;
-    vec2 large = duneRidges(1, x, wind, side, shift, 1.0, blur, scarcity);
+    // La nappe se déchire en plaques
+    float torn = smoothstep(0.1, 0.4, bare) * (1.0 - smoothstep(0.7, 1.0, bare));
+    sheet += 3.0 * meander.x * torn;
+    float amplitude = mix(1.0, 0.45, smoothstep(0.0, 0.6, scarcity));
+    vec2 large = duneRidges(1, x, wind, side, shift, amplitude, blur, scarcity, 0.6 * density);
     // Les ordinaires sont portées par les grandes : autour des grandes arêtes, il n'y a rien à calculer
-    float dunes = DUNE_MEAN - DUNE_BASE;
+    float dunes = mean;
     if (large.y > 0.0 && smallFade > 0.0) {
-      k = float(uDuneScale[1]);
-      vec3 swell = noised(k * field + vec2(5.7, 2.9), uDuneScale[1] * uFieldCell[0]);
-      wind += DUNE_WOBBLE * k / uBiomeScale * swell.yz;
-      shift.x += DUNE_WOBBLE * swell.x;
-      vec2 small = duneRidges(0, x, wind, side, shift, 0.8 + 0.4 * meander.x, blur, scarcity);
+      // Bruit oblique et allongé en travers du vent, pour que ses cellules ne se devinent pas : lignes d'une matrice entière
+      float k = float(uDuneScale[1]);
+      ivec2 u = ivec2(k * vec2(0.96, 0.28)), v = ivec2(k * vec2(-0.13, 0.45));
+      ivec2 c = ivec2(uFieldCell[0]);
+      vec3 swell = noised(vec2(dot(vec2(u), field), dot(vec2(v), field)) + vec2(5.7, 2.9),
+        uvec2(u.x * c.x + u.y * c.y, v.x * c.x + v.y * c.y));
+      drift = DUNE_WOBBLE / uBiomeScale * (swell.y * vec2(u) + swell.z * vec2(v));
+      wind += drift;
+      side += 1.5 * drift;
+      shift += DUNE_WOBBLE * vec2(1.0, 1.5) * swell.x;
+      vec2 small = duneRidges(0, x, wind, side, shift, amplitude * (0.8 + 0.4 * meander.x), blur, scarcity, density);
       // Entre les dunes, des arêtes secondaires basses, qui bordent des cuvettes
       float hollow = max(1.0 - DUNE_HOLLOW * sqrt(swell.x * swell.x + 0.0004 * blur), 0.0);
-      dunes = mix(dunes, small.x + DUNE_SWELL * hollow * hollow * small.y, smallFade);
+      dunes = mix(dunes, small.x + DUNE_SWELL * (1.0 - smoothstep(0.0, 0.4, scarcity)) * hollow * hollow * small.y, smallFade);
+      sheet += 4.0 * swell.x * torn * large.y * smallFade;
     }
-    h = mix(DUNE_MEAN, DUNE_BASE + large.x + dunes * large.y, largeFade);
+    h = mix(h, sheet + rise * (large.x + dunes * large.y), largeFade);
   }
+  h *= smoothstep(0.0, 6.0, shore);
   // Affleurement du sol dur, adouci
-  float above = h - lowered - 1.2;
+  float above = h - 1.2 * bare;
   return above > 1.2 ? above : above < -1.2 ? 0.0 : (above + 1.2) * (above + 1.2) / 4.8;
 }

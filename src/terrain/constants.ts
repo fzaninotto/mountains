@@ -244,13 +244,23 @@ export const DUNE_STAGGER = 0.12;
 export const DUNE_MEANDER = 0.38;
 export const DUNE_BAY = [-0.08, 0.4];
 /** Part des nœuds où deux dunes voisines ne sont pas soudées. */
-export const DUNE_GAP = 0.55;
-/** Distance à une arête sur laquelle s'efface le relief porté, par couche (moins de DUNE_FOOT et de 0,7 : voir duneRidges). */
-export const DUNE_CLEARING = [0.35, 0.65];
+export const DUNE_GAP = 0.35;
+/** Largeur des cellules en travers du vent, relative à la distance entre deux crêtes, par couche. */
+export const DUNE_BREADTH = [1.8, 1.3];
+/** Barkhanes isolées : bornes de leur demi-largeur, hauteur relative à leur largeur, et part des cellules occupées. */
+export const DUNE_BARCHAN_SIZE = [0.14, 0.46];
+export const DUNE_BARCHAN_ASPECT = 0.07;
+export const DUNE_BARCHAN_SHARE = 0.5;
+/** Distance à une arête sur laquelle s'efface le relief porté, par couche (moins de DUNE_FOOT : voir duneRidges). */
+export const DUNE_CLEARING = [0.35, 0.5];
+/** Hauteur, relative à celle de la dune, sur laquelle s'aplatit le bout des arêtes, par couche (voir duneRidges). */
+export const DUNE_LOW = [0.015, 0.08];
+/** Facteur qui rend aux dunes la hauteur que cet aplatissement leur retire. */
+export const DUNE_RAISE = [1.05, 1.25];
 /** Distance du pied du dos des dunes au bord amont de leur rangée. */
 export const DUNE_FOOT = 0.75;
 /** Déformation des rangées : amplitudes (m) d'un déplacement le long du vent et en travers. */
-export const DUNE_WAVE = [120, 140];
+export const DUNE_WAVE = [120, 100];
 /** Pente de la face d'avalanche (30° : les raccords et l'ondulation des arêtes l'amènent par endroits à 33° et plus). */
 export const DUNE_LEE_SLOPE = Math.tan((30 * Math.PI) / 180);
 /** Largeur maximale (m) du raccord adouci entre deux dunes. */
@@ -258,7 +268,7 @@ export const DUNE_MERGE = 2.5;
 /** Épaisseur (m) du sable entre les dunes, qui couvre le sol dur tant que le sable ne manque pas. */
 export const DUNE_BASE = 4;
 /** Arêtes secondaires entre les dunes : hauteur (m), et étroitesse. */
-export const DUNE_SWELL = 6;
+export const DUNE_SWELL = 4;
 export const DUNE_HOLLOW = 1.2;
 /** Ondulation des arêtes (m) et longueur d'onde (m) du bruit qui la donne, commun avec celle du sable sous les dunes. */
 export const DUNE_WOBBLE = 6;
@@ -267,9 +277,18 @@ export const DUNE_SWELL_WAVELENGTH = 90;
 export const DUNE_WARP_WAVELENGTH = 5000;
 export const DUNE_WARP = 900;
 /** Valeurs du même bruit (-1 à 1) entre lesquelles on passe du sol nu à l'erg complet. */
-export const DUNE_ABUNDANCE = [-0.75, -0.2];
-/** Enfoncement (m) des dunes sous le sol dur quand le sable manque. */
-export const DUNE_BURIAL = 30;
+export const DUNE_ABUNDANCE = [-0.75, 0];
+/**
+ * Langues de sable et couloirs de sol dur au bord des ergs : amplitude, relative à l'intervalle précédent, et fréquences
+ * du bruit qui les donne, multiples de celle du vent, dans son sens et en travers. Il déforme aussi les rangées : plus
+ * allongé, il alignerait les dunes dans le sens du vent.
+ */
+export const DUNE_STREAK = 0.3;
+export const DUNE_STREAK_SCALE = [7, 8];
+/** Abondance (0 à 1) en deçà de laquelle les dunes sont des barkhanes isolées, et au-delà de laquelle l'erg est continu. */
+export const DUNE_SCARCITY = [0.25, 0.95];
+/** Hauteur (m) du sol au-dessus de l'eau à partir de laquelle les dunes ont toute leur taille. */
+export const DUNE_SHORE_HEIGHT = 14;
 /** Épaisseur moyenne (m) d'un erg, qui remplace ses dunes au loin et contre le relief. */
 export const DUNE_MEAN = 11;
 /**
@@ -277,7 +296,7 @@ export const DUNE_MEAN = 11;
  * s'ajoutent pas, puisque les ordinaires s'effacent près des grandes arêtes. À recalculer (maximum de duneSand sur le
  * recul, la hauteur et la distance à l'arête) quand on change les hauteurs, DUNE_FOOT ou DUNE_CLEARING.
  */
-export const DUNE_MAX_HEIGHT = 81;
+export const DUNE_MAX_HEIGHT = 86;
 /** Octaves du relief conservées sous le sable (la plus fine : 190 m avec l'échelle par défaut). */
 export const SAND_OCTAVES = 6;
 /** Aridité (0 à 1) entre laquelle les dunes apparaissent : en dessous, la plaine semi-aride garde son herbe et son relief. */
@@ -489,18 +508,18 @@ const GLSL_FLOATS: Record<string, number | readonly number[]> = {
   DUNE_ADVANCE,
   DUNE_BAY,
   DUNE_FOOT,
-  DUNE_CLEARING,
+  DUNE_CLEARING, DUNE_LOW, DUNE_RAISE,
   DUNE_WAVE,
   DUNE_LEE_SLOPE,
   DUNE_MERGE,
   DUNE_WOBBLE,
   DUNE_BASE,
   DUNE_SWELL,
-  DUNE_GAP,
+  DUNE_GAP, DUNE_BREADTH, DUNE_BARCHAN_SIZE, DUNE_BARCHAN_ASPECT, DUNE_BARCHAN_SHARE,
   DUNE_HOLLOW,
   DUNE_WARP,
   DUNE_ABUNDANCE,
-  DUNE_BURIAL,
+  DUNE_STREAK, DUNE_STREAK_SCALE, DUNE_SCARCITY, DUNE_SHORE_HEIGHT,
   DUNE_MEAN,
   SAND_OCTAVES,
   ERG_ARIDITY,

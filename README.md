@@ -60,8 +60,9 @@ Chaque push sur `main` est testé, construit et publié sur la branche `gh-pages
 12. **Dunes procédurales** (`duneSand`) : des crêtes successives dans le sens du vent, chacune faite de croissants soudés
     par leurs cornes, avec un dos en pente douce, une arête vive et une face d'avalanche à l'angle de repos du sable.
     Chaque arête reste dans sa rangée : deux crêtes peuvent se rejoindre, jamais se croiser. Les dunes ordinaires
-    montent sur le dos des grandes. Là où le sable manque, l'erg s'enfonce sous le sol dur, dont ne dépassent que des
-    dunes isolées.
+    montent sur le dos des grandes. Au bord des ergs, la nappe de sable se déchire en plaques et les dunes se
+    détachent ; sur le sol dur, il n'en reste que des barkhanes isolées, de tailles variées. Vers le rivage, elles
+    s'effacent dans une plage : il n'y en a pas sous l'eau.
 13. **Champ de hauteur + creusement 3D** : sur les parois verticales, un champ de hauteur ne ferait que s'étirer ;
     on soustrait un bruit 3D, et le terrain devient une fonction de distance hybride (`surfaceDistance`).
     Hors des parois, les **strates dures percent les versants en bancs** discontinus de quelques mètres (`hillLedge`).
